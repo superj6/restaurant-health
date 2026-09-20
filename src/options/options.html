@@ -1,0 +1,64 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Restaurant Health Ratings</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font: 14px/1.5 system-ui, sans-serif; max-width: 680px; margin: 32px auto; padding: 0 16px; }
+    h1 { font-size: 20px; }
+    h2 { font-size: 15px; margin: 28px 0 6px; }
+    p.help { color: GrayText; margin: 4px 0 10px; font-size: 13px; }
+    .line { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+    input[type=text], input[type=number], select { padding: 5px 8px; font: inherit; }
+    button { padding: 5px 12px; font: inherit; cursor: pointer; }
+    #testOut { white-space: pre-wrap; font: 12px/1.5 ui-monospace, monospace; border: 1px solid GrayText; border-radius: 8px; padding: 10px; margin-top: 8px; min-height: 1.5em; }
+    .status { font-size: 13px; color: GrayText; }
+  </style>
+</head>
+<body>
+  <h1>Restaurant Health Ratings</h1>
+
+  <h2>Your location</h2>
+  <p class="help">Used only to guess which location of a chain you're looking at when the ordering site doesn't say. Stored locally; never sent anywhere.</p>
+  <div class="status" id="homeStatus"></div>
+  <div class="line">
+    <button id="geo">Use my current location</button>
+    <input type="text" id="zip" size="7" placeholder="ZIP code" inputmode="numeric">
+    <button id="setZip">Set from ZIP</button>
+    <button id="clearHome">Clear</button>
+  </div>
+  <p class="help">ZIP lookup works for Santa Clara County ZIP codes. Elsewhere, use the location button or enter coordinates:</p>
+  <div class="line">
+    <input type="text" id="latlng" size="24" placeholder="37.3541, -121.9552">
+    <button id="setLatLng">Set coordinates</button>
+  </div>
+
+  <h2>Default region</h2>
+  <p class="help">Searched when neither the restaurant's address nor your location is known.</p>
+  <div class="line"><select id="defaultProvider"></select></div>
+
+  <h2>Behavior</h2>
+  <div class="line">
+    <label><input type="checkbox" id="fetchStorePage"> When a match is uncertain, load the restaurant's page in the background to read its address</label>
+  </div>
+  <div class="line">
+    <label>Hover delay <input type="number" id="hoverDelay" min="100" max="3000" step="50" style="width:80px"> ms</label>
+  </div>
+
+  <h2>Santa Clara County data</h2>
+  <p class="help">The county's full facility list is cached locally for instant matching and refreshed weekly.</p>
+  <div class="line"><span class="status" id="sccStatus">Loading…</span> <button id="sccRefresh">Refresh now</button></div>
+
+  <h2>Test a lookup</h2>
+  <div class="line">
+    <input type="text" id="testName" size="30" placeholder="Restaurant name">
+    <input type="text" id="testStreet" size="24" placeholder="Street address (optional)">
+    <input type="text" id="testCity" size="14" placeholder="City (optional)">
+    <button id="testGo">Look up</button>
+  </div>
+  <div id="testOut"></div>
+
+  <script src="options.js"></script>
+</body>
+</html>

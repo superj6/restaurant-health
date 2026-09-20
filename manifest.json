@@ -1,0 +1,46 @@
+{
+  "manifest_version": 2,
+  "name": "Restaurant Health Ratings",
+  "version": "0.1.0",
+  "description": "Hover over a restaurant on DoorDash, Uber Eats, or Grubhub to see its official health inspection results.",
+  "icons": { "48": "icons/icon.svg", "96": "icons/icon.svg" },
+  "browser_specific_settings": {
+    "gecko": { "id": "restaurant-health@jgon.local", "strict_min_version": "109.0" }
+  },
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "geolocation",
+    "https://data.sccgov.org/*",
+    "https://data.cityofnewyork.us/*",
+    "https://data.cityofchicago.org/*",
+    "https://data.austintexas.gov/*"
+  ],
+  "background": {
+    "scripts": [
+      "src/background/matcher.js",
+      "src/background/providers/scc.js",
+      "src/background/providers/socrata.js",
+      "src/background/background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.doordash.com/*",
+        "*://*.trycaviar.com/*",
+        "*://*.ubereats.com/*",
+        "*://*.postmates.com/*",
+        "*://*.grubhub.com/*",
+        "*://*.seamless.com/*"
+      ],
+      "js": ["src/content/sites.js", "src/content/tooltip.js", "src/content/content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_action": {
+    "default_icon": "icons/icon.svg",
+    "default_title": "Restaurant Health Ratings — options"
+  },
+  "options_ui": { "page": "src/options/options.html", "open_in_tab": true }
+}
