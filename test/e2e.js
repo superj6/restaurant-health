@@ -14,9 +14,11 @@ const ROOT = path.join(__dirname, '..');
 const OUT = path.resolve(process.argv[2] || path.join(ROOT, 'test', 'out'));
 const PORT = 8377;
 const DRIVER = 'http://127.0.0.1:4455';
+// Large sites restrict what may run or be parsed on their pages; the extension has to cope.
+const CSP = "default-src 'self'; script-src 'nonce-t' 'strict-dynamic'; style-src 'self' 'nonce-t'; connect-src 'self'; require-trusted-types-for 'script'; trusted-types site-only";
 
 const FIXTURE = `<!doctype html><meta charset="utf-8"><title>fixture</title>
-<style>body{font:14px sans-serif;margin:24px;max-width:560px} .grid{display:grid;grid-template-columns:repeat(2,250px);gap:14px}
+<style nonce="t">body{font:14px sans-serif;margin:24px;max-width:560px} .grid{display:grid;grid-template-columns:repeat(2,250px);gap:14px}
 .card{display:block;border:1px solid #ccc;border-radius:10px;padding:10px;color:inherit;text-decoration:none;position:relative}
 .card a{color:inherit;text-decoration:none} .ph{display:block;height:30px;background:#ddd;border-radius:6px;margin-bottom:8px}.ov{position:absolute;inset:0}
 #carousel{width:200px;height:30px;overflow:auto;white-space:nowrap}</style>
@@ -81,6 +83,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const server = http.createServer((req, res) => {
     const m = /^\/store\/(?:[^/?]*-)?(\d+)/.exec(req.url);
     res.setHeader('content-type', 'text/html; charset=utf-8');
+    res.setHeader('content-security-policy', CSP);
     if (m) fetched.push(m[1]);
     if (m && m[1] === '403403') res.writeHead(403).end('Just a moment...');
     else if (m) res.end(STORES[m[1]] || '<!doctype html><h1>no structured data here</h1>');
@@ -90,7 +93,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const driver = spawn('geckodriver', ['--port', '4455'], { stdio: 'ignore' });
   let sessionId;
   try {
-    await sleep(1500);
+    for (let i = 0; i < 60 && !(await fetch(`${DRIVER}/status`).then((r) => r.ok, () => false)); i++) await sleep(250);
     const session = await wd('POST', '/session', { capabilities: { alwaysMatch: { 'moz:firefoxOptions': { args: ['-headless', '--width=1000', '--height=760'] } } } });
     sessionId = session.sessionId;
     const s = `/session/${sessionId}`;
