@@ -93,6 +93,10 @@
       const best = storesIn(card).get(store.id);
       hit = { anchor: direct, store: best && best.store.words ? best.store : store, card };
     } else {
+      // Settle this before looking further out, where the nearest link may
+      // belong to the restaurant next door.
+      const linkless = cardWithoutLink(el);
+      if (linkless) return linkless;
       // Some cards use a sibling overlay link rather than wrapping the content.
       let node = el;
       for (let i = 0; i < MAX_CLIMB && node && node !== document.body; i++, node = node.parentElement) {
@@ -107,43 +111,82 @@
         }
       }
     }
-    if (hit) {
-      // Links back to the store whose page this is ("see menu", breadcrumbs) aren't cards.
-      if (page && page.id === hit.store.id) return null;
-      return { ...hit.store, key: hit.store.id, anchor: hit.anchor, card: hit.card };
-    }
-
-    // A recognizable card that navigates by script, with no link to read.
-    const card = site.cardSelector && el.closest(site.cardSelector);
-    if (card && storesIn(card).size === 0) {
-      const target = { id: null, words: '', url: null, anchor: null, card };
-      const name = extractName(target);
-      return name ? { ...target, key: `name:${name}` } : null;
-    }
-    return null;
+    if (!hit) return null;
+    // Links back to the store whose page this is ("see menu", breadcrumbs) aren't cards.
+    if (page && page.id === hit.store.id) return null;
+    return { ...hit.store, key: hit.store.id, anchor: hit.anchor, card: hit.card };
   }
 
-  function extractName(target) {
-    const { card, anchor, words } = target;
+  // A card that navigates by script, so there is no link to read. Recognized by
+  // the site's own marker or, should that change, by its shape: a name that both
+  // the text and a label give, next to a distance or delivery time.
+  function cardWithoutLink(el) {
+    let card = site.cardSelector && el.closest(site.cardSelector);
+    if (!card) {
+      let node = el;
+      for (let i = 0; i < 16 && node && node !== document.body && !node.matches('main, ul, ol'); i++, node = node.parentElement) {
+        const text = node.textContent;
+        if (text.length > 1200) break;
+        if (!/\d\s*(mi|min|mins)\b/.test(text)) continue;
+        const names = X.confirmedNames(nameCandidates(node, null));
+        if (names.length > 1) break;
+        if (names.length === 1) {
+          card = node;
+          break;
+        }
+      }
+    }
+    if (!card || storesIn(card).size) return null;
+    const target = { id: null, words: '', url: null, anchor: null, card };
+    const name = extractName(target);
+    return name ? { ...target, key: `name:${name}` } : null;
+  }
+
+  function nameCandidates(card, anchor) {
     const candidates = [];
     const add = (source, text) => text && candidates.push({ source, text });
-    if (target.onStorePage) {
-      add('selector', card.textContent);
-      add('text', document.title.split(/\s+[|\-–—]\s+/)[0]);
-      return X.pickName(candidates, words) || X.tidy(card.textContent) || words;
-    }
     for (const sel of site.nameSelectors) for (const el of card.querySelectorAll(sel)) add('selector', el.textContent);
     for (const el of card.querySelectorAll('h1, h2, h3, h4, h5, [role="heading"]')) add('heading', el.textContent);
     const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT, {
       acceptNode: (n) => (n.parentElement && n.parentElement.closest('style, script, noscript') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
     });
-    for (let n = walker.nextNode(), i = 0; n && i < 60; n = walker.nextNode(), i++) add('text', n.nodeValue);
-    for (const el of [anchor, card]) {
+    for (let n = walker.nextNode(), i = 0; n && i < 150; n = walker.nextNode(), i++) add('text', n.nodeValue);
+    for (const el of [anchor, card, ...card.querySelectorAll('[role="group"][aria-label]')]) {
       const label = el && el.getAttribute('aria-label');
-      if (label) add('label', label.split(/\s*[,•·|]\s*/)[0]);
+      if (label) for (const text of new Set([label, label.split(/\s*[,•·|]\s*/)[0]])) add('label', text);
     }
+    for (const el of card.querySelectorAll('button[aria-label]')) add('save', X.savedName(el.getAttribute('aria-label')));
     for (const img of card.querySelectorAll('img[alt]')) add('alt', img.alt);
-    return X.pickName(candidates, words) || words;
+    return candidates;
+  }
+
+  function extractName(target) {
+    const { card, anchor, words } = target;
+    if (target.onStorePage) {
+      const candidates = [
+        { source: 'selector', text: card.textContent },
+        { source: 'text', text: document.title.split(/\s+[|\-–—]\s+/)[0] },
+      ];
+      return X.pickName(candidates, words) || X.tidy(card.textContent) || words;
+    }
+    return X.pickName(nameCandidates(card, anchor), words) || words;
+  }
+
+  // The page's own React state knows which store a card opens even when the
+  // markup doesn't say. Undocumented, so any surprise just means "unknown".
+  function storeIdFromPage(card, name) {
+    try {
+      const inner = [...card.querySelectorAll('span, h2, h3, div')].find((e) => !e.children.length && X.tidy(e.textContent) === name);
+      for (const el of [inner, card]) {
+        const raw = el && (el.wrappedJSObject || el);
+        const key = raw && Object.keys(raw).find((k) => k.startsWith('__reactFiber$'));
+        const id = key && X.storeIdFromFiber(raw[key]);
+        if (id) return id;
+      }
+    } catch (e) {
+      // fall through
+    }
+    return null;
   }
 
   // ---------- finding the restaurant's address ----------
@@ -181,6 +224,8 @@
       const doFetch = typeof content !== 'undefined' && content.fetch ? content.fetch.bind(content) : fetch;
       const res = await doFetch(target.url, { credentials: 'include', signal: ctl.signal });
       if (res.ok) address = addressFromDocument(new DOMParser().parseFromString(await res.text(), 'text/html'), want);
+      // An id we inferred has to lead to a page about the same restaurant.
+      if (address && target.inferredId && address.name && !X.sameName(address.name, name)) address = null;
       else if (res.status === 403 || res.status === 429) noFetchUntil = Date.now() + FETCH_COOLDOWN;
     } catch (e) {
       address = null;
@@ -196,6 +241,10 @@
   async function run(target) {
     const seq = ++requestSeq;
     const name = extractName(target);
+    if (!target.id && site.urlFor) {
+      const id = storeIdFromPage(target.card, name);
+      if (id) target = { ...target, id, url: site.urlFor(id), inferredId: true };
+    }
     const stale = () => seq !== requestSeq || !current || current.key !== target.key;
     const show = (res) => RH.tooltip.show(target.card, res);
     const ask = (address) =>

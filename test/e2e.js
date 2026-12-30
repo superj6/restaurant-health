@@ -2,8 +2,8 @@
 // Serves pages that mimic DoorDash's markup, installs a copy of the extension
 // patched to run on localhost (and with its tooltip readable from the page),
 // moves a real pointer over things, and checks what the tooltip says.
-// Screenshots go to outDir. The fixtures are modelled on descriptions of
-// DoorDash's pages, not captured from it.
+// Screenshots go to outDir. The feed cards copy the structure of real ones from
+// doordash.com/home (Dec 2026); store pages are modelled on descriptions.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -17,8 +17,26 @@ const DRIVER = 'http://127.0.0.1:4455';
 // Large sites restrict what may run or be parsed on their pages; the extension has to cope.
 const CSP = "default-src 'self'; script-src 'nonce-t' 'strict-dynamic'; style-src 'self' 'nonce-t'; connect-src 'self'; require-trusted-types-for 'script'; trusted-types site-only";
 
+// A home-page card: photo carousel with dishes, then the name; no link anywhere.
+const feedCard = (id, name, testid = 'store-card-container') => `<div class="card" data-testid="${testid}">
+  <div><div role="group" aria-label="${name}"><button aria-label="Previous photo">&lt;</button><button aria-label="Next photo">&gt;</button>
+    <div data-anchor-id="WindowShoppingCarousel"><div><div data-testid="hero-image-scrim"></div><picture><img id="${id}-photo" class="ph" alt="${name}" src="/x.png"></picture></div></div>
+    <div><div><span>Regular Breakfast Burrito</span><div><span>·</span><span>$13.25</span></div></div><span>#3 Most Liked</span></div></div></div>
+  <div><div><div><span id="${id}">${name}</span></div><button aria-label="Save ${name}">♡</button></div>
+    <div><div role="img" aria-label="4.6 stars, 3k+ reviews"><span>4.6</span><span>(3k+)</span></div><span>·</span><span>1.4 mi</span><span>·</span><span>23 min</span></div></div></div>`;
+// What React leaves on the page's elements: the card's own component knows its
+// store, the carousel above it knows all of them.
+const REACT = `<script nonce="t">
+  const click = (id) => ({ click: { name: 'navigate', data: JSON.stringify({ uri: 'store/' + id + '/?cursor=x', domain: 'https://www.doordash.com/' }) } });
+  const carousel = { memoizedProps: { facets: [{ events: click(4242) }, { events: click(5151) }] }, return: null };
+  const host = (el, up) => (el['__reactFiber$k3y'] = { memoizedProps: { className: 'x' }, return: up });
+  const card = document.querySelector('#lopez').closest('.card');
+  host(document.querySelector('#lopez'), host(card, { memoizedProps: { facet: { events: click(4242) } }, return: carousel }));
+  host(document.querySelector('#espuela').closest('.card'), carousel);
+</script>`;
+
 const FIXTURE = `<!doctype html><meta charset="utf-8"><title>fixture</title>
-<style nonce="t">body{font:14px sans-serif;margin:24px;max-width:560px} .grid{display:grid;grid-template-columns:repeat(2,250px);gap:14px}
+<style nonce="t">body{font:14px sans-serif;margin:12px} .grid{display:grid;grid-template-columns:repeat(3,210px);gap:10px}
 .card{display:block;border:1px solid #ccc;border-radius:10px;padding:10px;color:inherit;text-decoration:none;position:relative}
 .card a{color:inherit;text-decoration:none} .ph{display:block;height:30px;background:#ddd;border-radius:6px;margin-bottom:8px}.ov{position:absolute;inset:0}
 #carousel{width:200px;height:30px;overflow:auto;white-space:nowrap}</style>
@@ -37,7 +55,10 @@ const FIXTURE = `<!doctype html><meta charset="utf-8"><title>fixture</title>
     <span>Zzyzx Nonexistent Bistro</span><br><span>New • 2.0 mi</span></a>
   <a id="outside" class="card" href="/store/burger-king-fremont-888/"><span class="ph"></span><span>Burger King</span></a>
   <a id="blocked" class="card" href="/store/chipotle-mexican-grill-403403/"><span class="ph"></span><span>Chipotle Mexican Grill</span></a>
-</div><div id="carousel"><div style="width:900px">other restaurants</div></div>`;
+  ${feedCard('espuela', 'Taqueria La Espuela')}
+  ${feedCard('lopez', 'Lopez Taqueria')}
+  ${feedCard('renamed', 'Orenchi Ramen', 'some-new-name')}
+</div><div id="carousel"><div style="width:900px">other restaurants</div></div>${REACT}`;
 
 const ld = (name, a) => `<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@type': 'Restaurant', name, address: { '@type': 'PostalAddress', streetAddress: a.street, addressLocality: a.city, addressRegion: a.state, postalCode: a.zipCode }, geo: { latitude: a.lat, longitude: a.lng } })}</script>`;
 // Streamed the way Next.js does it: one row, split over two script tags.
@@ -52,6 +73,7 @@ const page = (name, data, body = '') => `<!doctype html><meta charset="utf-8"><t
 
 const STORES = {
   24680: page('Chipotle Mexican Grill', flight('24680', 'Chipotle Mexican Grill', GREAT_MALL)),
+  4242: page('Lopez Taqueria', flight('4242', 'Lopez Taqueria', { street: '614 E Evelyn Ave', city: 'Sunnyvale', state: 'CA', zipCode: '94086', lat: null, lng: null })),
   555: page("Joe's Pizza", ld("Joe's Pizza", CARMINE), '<a id="item" href="/store/555/item/42">Cheese Pizza</a>'),
 };
 
@@ -94,7 +116,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let sessionId;
   try {
     for (let i = 0; i < 60 && !(await fetch(`${DRIVER}/status`).then((r) => r.ok, () => false)); i++) await sleep(250);
-    const session = await wd('POST', '/session', { capabilities: { alwaysMatch: { 'moz:firefoxOptions': { args: ['-headless', '--width=1000', '--height=760'] } } } });
+    const session = await wd('POST', '/session', { capabilities: { alwaysMatch: { 'moz:firefoxOptions': { args: ['-headless', '--width=1000', '--height=1000'] } } } });
     sessionId = session.sessionId;
     const s = `/session/${sessionId}`;
     await wd('POST', `${s}/moz/addon/install`, { addon: fs.readFileSync(xpi).toString('base64'), temporary: true });
@@ -103,7 +125,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const tip = () => js(`const h = document.querySelector('[data-restaurant-health]'); const t = h && h.shadowRoot.querySelector('.tip');
       return t && !t.hidden ? t.innerText.replace(/\\s+/g, ' ') : '';`);
     const move = async (selector) => {
-      const actions = [{ type: 'pointerMove', origin: 'viewport', x: 940, y: 640, duration: 0 }];
+      const actions = [{ type: 'pointerMove', origin: 'viewport', x: 960, y: 760, duration: 0 }];
       if (selector) {
         const el = await wd('POST', `${s}/element`, { using: 'css selector', value: selector });
         actions.push({ type: 'pointerMove', origin: el, x: 0, y: 0, duration: 60 });
@@ -143,6 +165,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await hover('chain branch found through streamed page data', '#chain', /246 GREAT MALL DR(?!.*several)/);
     await hover('overlay link with an id-only URL', '#overlay', /several possible matches Couldn't tell.*1228 S ABEL/);
     await hover('card without any link', '#nolink', /LA BAMBA TAQUERIA/);
+    await hover('home-page card, over its name', '#espuela', /LA ESPUELA MEXICAN FOOD 854 W DANA/);
+    await hover('home-page card, over its photo', '#espuela-photo', /LA ESPUELA MEXICAN FOOD 854 W DANA/);
+    await hover('home-page card of a chain, resolved through page state', '#lopez', /LOPEZ TAQUERIA #6 614 E EVELYN AV(?!.*several)/);
+    await hover('home-page card after its markers are renamed', '#renamed', /ORENCHI RAMEN 170 STATE/);
     await hover('unknown restaurant', '#missing', /Nothing matching “Zzyzx Nonexistent Bistro”/);
     await hover('restaurant outside the county', '#outside', /Fremont isn't covered/);
     await hover('site refuses the background request', '#blocked', /several possible matches Couldn't tell/);

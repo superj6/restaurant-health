@@ -34,6 +34,8 @@ const CASES = [
   ['scc', { name: 'Orenchi Ramen' }, { one: /170 STATE/ }],
   ['scc', dd('Orenchi Ramen', 'orenchi ramen santa clara', { address: { street: '3540 Homestead Rd', city: 'Santa Clara', state: 'CA' } }), { away: true }],
   ['scc', { name: 'Taqueria La Bamba' }, { one: /ARROYO/ }],
+  ['scc', { name: 'Taqueria La Espuela' }, { one: /854 W DANA/ }],
+  ['scc', { name: 'Lopez Taqueria' }, { any: /./ }],
   ['scc', dd('Burger King', 'burger king fremont'), { nocoverage: /Fremont/ }],
   ['scc', { name: 'Zzyzx Nonexistent Bistro' }, { none: true }],
   ['scc', { name: 'Pizza' }, { none: true }],

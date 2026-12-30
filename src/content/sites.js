@@ -38,7 +38,9 @@
         };
       },
       slugEndsWithCity: true,
-      cardSelector: '[data-anchor-id="StoreCard"], [data-testid="card.store"]',
+      // Feed cards (store-card-container) hold no link at all; they navigate by script.
+      cardSelector: '[data-testid="store-card-container"], [data-anchor-id="StoreCard"], [data-testid="card.store"]',
+      urlFor: (id) => `${location.origin}/store/${id}/`,
       nameSelectors: ['[data-telemetry-id="store.name"]', '[data-anchor-id="StoreName"]', '[data-testid="store-name"]'],
       headerSelectors: ['[data-testid="storeHeaderName"]', '[data-anchor-id="StoreHeaderName"]'],
     },

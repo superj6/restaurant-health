@@ -51,7 +51,10 @@ updating (2019 and 2024), and King County's now requires a login, so they're not
 (all of DoorDash's forms count as one store: `/store/name-city-123/`, `/store/123/456/`,
 `/convenience/store/123/`; menu-item links are ignored). Text on the card that agrees
 with the words in the URL is taken as the name, so promo lines and cuisine labels
-aren't mistaken for it.
+aren't mistaken for it. DoorDash's home-page cards contain no link and list dishes
+before the restaurant, so there the name is the text the card repeats in its labels
+("Save Lopez Taqueria"), and the store id is read from the page's React state
+(undocumented; if it goes missing, chains are listed instead of resolved).
 
 **Finding its address.** Used in this order:
 
@@ -91,9 +94,10 @@ npx web-ext@7 lint --ignore-files "test/**"   # (latest web-ext needs Node 20+)
 ```
 
 `test/e2e.js` needs `firefox`, `geckodriver`, and `zip` on the PATH. DoorDash blocks
-automated access, so its fixtures are modelled on public descriptions of the site's
-markup rather than captured pages; check a real page after changing detection.
+automated access, so tests can't run against it. The home-page card fixture copies a
+real card's structure (Dec 2026); the store-page fixtures are modelled on public
+descriptions, so check a real page after changing how those are read.
 
-Site detection (`src/content/sites.js`) keys off store-URL shapes rather than CSS
-classes, so it should survive site redesigns; if a site changes its URL scheme,
-that file is the place to update.
+Site detection (`src/content/sites.js`) keys off store-URL shapes and a few test-id
+attributes rather than CSS classes, with a fallback that recognizes a card by its
+shape. If a site changes its URLs or markers, that file is the place to update.

@@ -38,6 +38,7 @@
   const PLACED_NAME = 0.45; // enough name similarity when the address already agrees
   const BRAND_NAME = 0.3; // ...or this much, if the name's most distinctive word is shared
   const PLAIN_NAME = 0.62; // ...and when it's all there is to go on
+  const LOOKALIKE_NAME = 0.75; // ...without the brand word: "PHO HANOI" for "PHO HA NOI", not "EL ABUELO" for "LA ESPUELA"
 
   function clean(s) {
     return String(s || '')
@@ -102,6 +103,9 @@
       out.push({ tokens, k });
     };
     add(s, 1);
+    // "LOPEZ TAQUERIA #6", "LOPEZ TAQUERIA 3": branch numbers the sign doesn't show.
+    const unnumbered = (t) => t.replace(/#\s*\d+\b/g, ' ').replace(/([A-Za-z.')])\s+\d{1,2}\s*$/, '$1');
+    add(unnumbered(s), 0.99);
     const named = (t) => nameTokens(t).some((x) => !GENERIC.has(x) && x.length > 1);
     const paren = /\(([^)]*)\)?/.exec(s);
     const outside = s.replace(/\([^)]*\)?/g, ' ');
@@ -109,9 +113,9 @@
       add(outside, 0.98);
       if (nameTokens(paren[1]).length >= 2 && named(paren[1])) add(paren[1], 0.95);
     }
-    for (const part of outside.split(/\s*\/\s*|\bD\s*\/?\s*B\s*\/?\s*A\b/i)) if (named(part)) add(part, 0.97);
+    for (const part of outside.split(/\s*\/\s*|\bD\s*\/?\s*B\s*\/?\s*A\b/i)) if (named(part)) add(unnumbered(part), 0.97);
     const head = outside.split(/\s+[-–—@]\s+|\s*@\s*/)[0];
-    if (named(head)) add(head, 0.97);
+    if (named(head)) add(unnumbered(head), 0.97);
     return out;
   }
 
@@ -358,7 +362,7 @@
   // contradicted: the restaurant's own address says it is somewhere else.
   function scoreCandidate(q, cand, weight) {
     const name = bestNameScore(q, cand, weight);
-    const brand = name >= BRAND_NAME && name < PLAIN_NAME && sharesBrand(q, cand, weight);
+    const brand = name >= BRAND_NAME && sharesBrand(q, cand, weight);
     let loc = 0;
     let dist = null;
     let placed = false;
@@ -427,7 +431,7 @@
   }
 
   function accepted(s) {
-    return !s.contradicted && (s.name >= PLAIN_NAME || (s.placed && (s.brand || s.name >= PLACED_NAME)));
+    return !s.contradicted && (s.name >= (s.brand ? PLAIN_NAME : LOOKALIKE_NAME) || (s.placed && (s.brand || s.name >= PLACED_NAME)));
   }
 
   const placeKey = (c) => (c.addr && c.addr.num ? `${c.addr.num} ${c.addr.street.join(' ')}|${c.cityName}` : `id:${c.id}`);
@@ -465,7 +469,7 @@
     }
 
     const top = ok[0];
-    const { placed, name, inCity } = top.score;
+    const { placed, name, brand, inCity } = top.score;
     // A peer is a rival the evidence can't separate from the top match: similar
     // name and no worse on location (home proximity alone doesn't separate them).
     const evidence = (s) => s.name + s.loc;
@@ -484,7 +488,7 @@
     if (placed) confidence = name >= PLAIN_NAME ? 'high' : 'medium';
     else if (ambiguous) confidence = name >= 0.7 ? 'medium' : 'low';
     else if (name >= 0.9 && !doubt) confidence = 'high';
-    else if (name >= 0.75) confidence = 'medium';
+    else if (name >= 0.75 || brand) confidence = 'medium';
     if (confidence === 'high' && !placed && q && (q.hintCity || q.city) && !inCity) confidence = 'medium';
 
     return {

@@ -60,6 +60,35 @@ test('names that begin with a badge word survive', () => {
   assert.equal(pick(['New', 'New York Pizza'], 'new york pizza san jose'), 'New York Pizza');
 });
 
+// The text of a real home-page card (Dec 2026): dishes come first, there's no
+// link, and the name is only distinguished by being repeated in labels.
+const FEED_CARD = [
+  ['text', 'Regular Breakfast Burrito'], ['text', '·'], ['text', '$13.25'], ['text', '#3 Most Liked'], ['text', 'Chilaquiles'], ['text', '89% (28)'],
+  ['text', 'Taqueria La Espuela'], ['text', '4.6'], ['text', '(3k+)'], ['text', '1.4 mi'], ['text', '23 min'], ['text', 'Sponsored'],
+  ['label', 'Taqueria La Espuela'], ['save', X.savedName('Save Taqueria La Espuela')], ['alt', 'Taqueria La Espuela'],
+];
+test('a DoorDash feed card gives the restaurant, not a dish', () => {
+  assert.equal(pick(FEED_CARD, ''), 'Taqueria La Espuela');
+  assert.deepEqual(X.confirmedNames(FEED_CARD.map(([source, text]) => ({ source, text }))), ['Taqueria La Espuela']);
+  assert.equal(X.savedName('Remove Lopez Taqueria from your saved stores'), 'Lopez Taqueria');
+  assert.equal(X.savedName('Next photo'), null);
+});
+
+test('store id from React state', () => {
+  const chain = (...props) => props.reduceRight((ret, memoizedProps) => ({ memoizedProps, return: ret }), null);
+  const id = (...props) => X.storeIdFromFiber(chain(...props));
+  const click = (n) => ({ events: { click: { data: JSON.stringify({ uri: `store/${n}/?cursor=abc`, domain: 'https://www.doordash.com/' }) } } });
+  assert.equal(id({ className: 'x' }, null, { facet: click(49234) }), '49234');
+  assert.equal(id({ store: { storeId: 49234, items: [{ url: '/store/49234/item/9/' }] } }), '49234');
+  assert.equal(id({ logging: '{\\"store_id\\":\\"49234\\"}' }), '49234');
+  assert.equal(id({ a: 1 }, { feed: [click(1111), click(2222)] }), null); // a whole carousel
+  assert.equal(id({ a: 1 }, { feed: [click(1111), click(2222)] }, { page: click(3333) }), null); // ...and nothing above it
+  assert.equal(id({ href: 'search/store/7-eleven' }), null);
+  const loop = { x: click(49234) };
+  loop.self = loop;
+  assert.equal(id(loop), '49234');
+});
+
 // ---------- addresses ----------
 
 const flight = (...rows) => {
@@ -76,7 +105,7 @@ test('address from JSON-LD, ignoring the site operator', () => {
     JSON.stringify({ '@graph': [{ '@type': 'Restaurant', name: 'Chipotle Mexican Grill', address: { streetAddress: '246 Great Mall Dr', addressLocality: 'Milpitas', addressRegion: 'CA', postalCode: '95035' }, geo: { latitude: '37.4157', longitude: '-121.8977' } }] }),
     '{not json',
   ];
-  assert.deepEqual(X.addressFromPage({ jsonLd }, STORE), { street: '246 Great Mall Dr', city: 'Milpitas', state: 'CA', zip: '95035', lat: 37.4157, lng: -121.8977 });
+  assert.deepEqual(X.addressFromPage({ jsonLd }, STORE), { street: '246 Great Mall Dr', city: 'Milpitas', state: 'CA', zip: '95035', lat: 37.4157, lng: -121.8977, name: 'Chipotle Mexican Grill' });
 });
 
 test('address from streamed Next.js data, never the customer address', () => {
@@ -145,6 +174,20 @@ test('numbers in a name count, store numbers do not', () => {
   const d = run({ name: 'BBQ 152' }, [fac('BBQ HOUSE', '1 A ST', 'GILROY'), fac('BBQ 152', '2 A ST', 'GILROY')]);
   assert.equal(top(d).name, 'BBQ 152');
   assert.equal(run({ name: 'Pho 909' }, [fac('PHO 111', '1 A ST', 'GILROY')]), null);
+});
+
+test('branch numbers do not single out one branch', () => {
+  const lopez = ['LOPEZ TAQUERIA', 'LOPEZ TAQUERIA 3', 'LOPEZ TAQUERIA #6', 'LOPEZ TAQUERIA 7'].map((n, i) => fac(n, `${i + 1}00 EVELYN AV`, 'SUNNYVALE'));
+  const d = run({ name: 'Lopez Taqueria' }, lopez);
+  assert.deepEqual([d.ambiguous, d.totalPeers], [true, 4]);
+  assert.equal(top(run({ name: 'Lopez Taqueria', address: { street: '300 Evelyn Ave', city: 'Sunnyvale' } }, lopez)).name, 'LOPEZ TAQUERIA #6');
+  assert.equal(top(run({ name: 'Pho 88' }, [fac('PHO 99', '1 B ST', 'GILROY'), fac('PHO 88', '2 B ST', 'GILROY')])).name, 'PHO 88');
+});
+
+test('similar letters are not a match', () => {
+  const d = run({ name: 'Taqueria La Espuela' }, [fac('TAQUERIA EL ABUELO', '1005 LINCOLN AV', 'SAN JOSE'), fac('LA ESPUELA MEXICAN FOOD', '854 W DANA ST', 'MOUNTAIN VIEW')]);
+  assert.deepEqual([top(d).name, d.ambiguous], ['LA ESPUELA MEXICAN FOOD', false]);
+  assert.equal(run({ name: 'Golden Wok' }, [fac('THE WOK', '3050 HECKER PASS HY', 'GILROY')]), null);
 });
 
 const IKES = [

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Restaurant Health Ratings",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Hover over a restaurant on DoorDash, Uber Eats, or Grubhub to see its official health inspection results.",
   "icons": { "48": "icons/icon.svg", "96": "icons/icon.svg" },
   "browser_specific_settings": {

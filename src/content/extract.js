@@ -38,21 +38,52 @@
     return p && r ? 0.5 * p + 0.5 * r : 0;
   }
 
-  const SOURCE_WEIGHT = { selector: 0.5, heading: 0.35, label: 0.2, text: 0.15, alt: 0.1 };
+  const SOURCE_WEIGHT = { selector: 0.5, heading: 0.35, label: 0.2, text: 0.15, save: 0.15, alt: 0.1 };
+
+  // Which kinds of source give each name: fold(name) -> Set of sources.
+  function sourcesByName(candidates) {
+    const by = new Map();
+    for (const c of candidates) {
+      const key = fold(c.text) || tidy(c.text);
+      if (!by.has(key)) by.set(key, new Set());
+      by.get(key).add(c.source);
+    }
+    return by;
+  }
 
   // candidates: [{text, source}] in document order. Text that agrees with the
-  // URL wins, so a promo line or cuisine label can't pass for the name.
+  // URL, or that the card repeats (as its label, photo description, "Save X"
+  // button), wins, so a promo line or a dish can't pass for the restaurant.
   function pickName(candidates, slugWords) {
+    const sources = sourcesByName(candidates);
     let best = null;
     candidates.forEach((c, i) => {
       const text = tidy(c.text);
       if (!text) return;
       const agree = slugAgreement(text, slugWords);
       if (!plausibleName(text)) return;
-      const score = (SOURCE_WEIGHT[c.source] || 0) + 1.2 * agree - Math.min(i, 30) * 0.003;
+      const score = (SOURCE_WEIGHT[c.source] || 0) + 1.2 * agree +
+        0.5 * (sources.get(fold(text) || text).size - 1) - Math.min(i, 30) * 0.003;
       if (!best || score > best.score) best = { text, score };
     });
     return best ? best.text : null;
+  }
+
+  // Names that visible text and an accessibility label both give.
+  function confirmedNames(candidates) {
+    const names = new Map();
+    const sources = sourcesByName(candidates);
+    for (const c of candidates) {
+      const key = fold(c.text) || tidy(c.text);
+      if (c.source === 'text' && sources.get(key).size > 1 && plausibleName(tidy(c.text))) names.set(key, tidy(c.text));
+    }
+    return [...names.values()];
+  }
+
+  // "Save Lopez Taqueria" -> "Lopez Taqueria"
+  function savedName(label) {
+    const m = /^(?:un)?(?:save|favou?rite|remove|add)\s+(.+?)(?:\s+(?:to|from)\s+(?:your\s+)?(?:saved|favou?rites|list).*)?$/i.exec(tidy(label));
+    return m ? m[1] : null;
   }
 
   function sameName(a, b) {
@@ -118,6 +149,8 @@
   // Pages also embed the *customer's* address. It must never be mistaken for the restaurant's.
   const CUSTOMER_KEY = /consumer|customer|drop_?off|delivery_?address|deliver_?to|\buser|profile|default_?address|shipping|billing/i;
 
+  const NAME_KEYS = ['name', 'storeName', 'businessName', 'title', 'displayName'];
+
   // Does this object describe the wanted store? yes: >0, no: -1, can't say: 0
   function identity(o, want) {
     if (want.id) {
@@ -128,7 +161,7 @@
       }
       if (sid != null && typeof sid !== 'object') return -1;
     }
-    const name = first(o, ['name', 'storeName', 'businessName', 'title', 'displayName']);
+    const name = first(o, NAME_KEYS);
     if (name) return want.name && sameName(name, want.name) ? 2 : -1;
     return STORE_TYPE.test(String(o['@type'] || '')) ? 1 : 0;
   }
@@ -143,12 +176,12 @@
     function judge(chain) {
       // chain: [{obj, key}], outermost first; the last entry holds the address.
       for (let i = chain.length - 1, up = 0; i >= 0 && up <= 4; i--, up++) {
-        if (CUSTOMER_KEY.test(chain[i].key) || CUSTOMER_KEY.test(String(chain[i].obj.__typename || ''))) return 0;
+        if (CUSTOMER_KEY.test(chain[i].key) || CUSTOMER_KEY.test(String(chain[i].obj.__typename || ''))) return { who: 0 };
         const who = identity(chain[i].obj, want);
-        if (who > 0) return who;
-        if (who < 0) return 0;
+        if (who > 0) return { who, name: first(chain[i].obj, NAME_KEYS) };
+        if (who < 0) return { who: 0 };
       }
-      return 0;
+      return { who: 0 };
     }
 
     function visit(node, key, chain, depth) {
@@ -174,10 +207,10 @@
       const here = [...chain.slice(-6), { obj: node, key }];
       const a = readAddress(node);
       if (a) {
-        const who = judge(here);
+        const { who, name } = judge(here);
         const score = who && who + (a.street ? 0.4 : 0) + (a.city || a.zip ? 0.3 : 0) + (a.lat != null ? 0.2 : 0);
-        if (who && a.street && (!best || score > best.score)) best = { a, score, who };
-        if (who && a.lat != null && (!bestGeo || who > bestGeo.who)) bestGeo = { a, who };
+        if (who && a.street && (!best || score > best.score)) best = { a: { ...a, name }, score, who };
+        if (who && a.lat != null && (!bestGeo || who > bestGeo.who)) bestGeo = { a: { ...a, name }, who };
       }
       for (const k of Object.keys(node)) visit(node[k], k, here, depth + 1);
     }
@@ -304,8 +337,50 @@
     return faq ? { ...faq, lat: geo ? geo.lat : null, lng: geo ? geo.lng : null } : geo;
   }
 
+  // ---------- framework state ----------
+
+  const STORE_REF = [
+    /(?<!search\/)\bstore\/(?:[^/?#"\s]*-)?(\d{2,})(?=[/?#"&\s]|$)/g, // "store/49234/?..."
+    /"?store_?id"?\s*:\s*"?(\d{2,})/gi, // JSON inside a string
+  ];
+
+  // The one store id mentioned in a component's props; null if none, or
+  // 'many' if there are several (or too much to look through to be sure).
+  function storeIdIn(props) {
+    const ids = new Set();
+    const seen = new Set();
+    let budget = 3000;
+    const visit = (v, key, depth) => {
+      if (ids.size > 1 || budget <= 0) return;
+      budget--;
+      if (typeof v === 'string' || typeof v === 'number') {
+        if (/^store_?id$/i.test(key) && /^\d{2,}$/.test(String(v))) ids.add(String(v));
+        else if (typeof v === 'string' && v.length > 7 && v.length < 20000) {
+          const text = v.replace(/\\+/g, '');
+          for (const re of STORE_REF) for (const m of text.matchAll(re)) ids.add(m[1]);
+        }
+        return;
+      }
+      if (!v || typeof v !== 'object' || depth > 9 || seen.has(v) || v.nodeType) return;
+      seen.add(v);
+      for (const k of Object.keys(v)) if (k !== '_owner' && k !== 'ref' && k !== '_store') visit(v[k], Array.isArray(v) ? key : k, depth + 1);
+    };
+    visit(props, '', 0);
+    return ids.size > 1 || budget <= 0 ? 'many' : ids.size ? [...ids][0] : null;
+  }
+
+  // Climbs from a React fiber towards the root, to the first component that
+  // knows which store it is showing. Stops at anything holding several.
+  function storeIdFromFiber(fiber) {
+    for (let f = fiber, i = 0; f && i < 40; f = f.return, i++) {
+      const id = f.memoizedProps && typeof f.memoizedProps === 'object' ? storeIdIn(f.memoizedProps) : null;
+      if (id) return id === 'many' ? null : id;
+    }
+    return null;
+  }
+
   RH.extract = {
-    tidy, plausibleName, slugAgreement, pickName, sameName,
+    tidy, plausibleName, slugAgreement, pickName, confirmedNames, savedName, sameName, storeIdFromFiber,
     parseUsAddress, findStoreAddress, flightText, parseFlight, addressFromPage,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
