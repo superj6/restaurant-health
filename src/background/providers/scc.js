@@ -7,7 +7,8 @@
 
   const BASE = 'https://data.sccgov.org/resource';
   const BUSINESS = 'vuw7-jmjk';
-  const INSPECTIONS = '2u2d-8jej'; // note: the county misspells the id column "inpsection_id"
+  const INSPECTIONS = '2u2d-8jej';
+  const INSPECTION_ID = ['inpsection_id', 'inspection_id']; // the county's spelling, and the one they might fix it to
   const VIOLATIONS = 'wkaa-4ccv';
   const STORAGE_KEY = 'scc_index_v1';
   const MAX_AGE_MS = 7 * 24 * 3600 * 1000;
@@ -23,30 +24,54 @@
   const CITIES = new Set([
     'SAN JOSE', 'SANTA CLARA', 'SUNNYVALE', 'MOUNTAIN VIEW', 'PALO ALTO', 'MILPITAS', 'CUPERTINO',
     'CAMPBELL', 'LOS GATOS', 'SARATOGA', 'LOS ALTOS', 'LOS ALTOS HILLS', 'MORGAN HILL', 'GILROY',
-    'MONTE SERENO', 'STANFORD', 'SAN MARTIN', 'ALVISO',
+    'MONTE SERENO', 'STANFORD', 'SAN MARTIN', 'ALVISO', 'COYOTE',
   ]);
+  // Within delivery range of the county line, or inside the bounding box below,
+  // but inspected by someone else.
+  const NOT_HERE = new Set([
+    'FREMONT', 'NEWARK', 'UNION CITY', 'HAYWARD', 'PLEASANTON', 'DUBLIN', 'OAKLAND', 'BERKELEY', 'SAN LEANDRO',
+    'MENLO PARK', 'EAST PALO ALTO', 'REDWOOD CITY', 'ATHERTON', 'PORTOLA VALLEY', 'WOODSIDE', 'SAN CARLOS', 'BELMONT',
+    'FOSTER CITY', 'SAN MATEO', 'BURLINGAME', 'MILLBRAE', 'SAN BRUNO', 'DALY CITY', 'SOUTH SAN FRANCISCO', 'SAN FRANCISCO',
+    'HALF MOON BAY', 'SANTA CRUZ', 'SCOTTS VALLEY', 'CAPITOLA', 'SOQUEL', 'APTOS', 'FELTON', 'BOULDER CREEK', 'BEN LOMOND', 'WATSONVILLE',
+  ]);
+  const ZIPS = /^(940(22|23|24|35|39|40|41|42|43|85|86|87|88|89)|943(01|02|04|05|06|09)|950(02|08|09|11|13|14|15|20|21|26|30|31|32|35|36|37|38|42|44|46|5\d|70|71)|951\d\d)$/;
 
   let raw = null; // {fetchedAt, biz, insp}
   let index = null; // derived search structures
   let loading = null;
   let refreshing = null;
 
-  async function fetchJson(url) {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`SCC data request failed (${res.status})`);
-    return res.json();
+  const fetchJson = (url, opts) => RH.fetchJson(url, { label: 'Santa Clara County data', ...opts });
+
+  async function downloadInspections() {
+    let failure;
+    for (const id of INSPECTION_ID) {
+      try {
+        const rows = await fetchJson(
+          `${BASE}/${INSPECTIONS}.json?$select=business_id,${id} as id,date,score,result,type&$order=date DESC&$limit=200000`,
+          { timeout: 60000 }
+        );
+        return rows;
+      } catch (e) {
+        if (e.status !== 400) throw e;
+        failure = e; // no such column; try the other spelling
+      }
+    }
+    throw failure;
   }
 
   async function download() {
     const [biz, insp] = await Promise.all([
-      fetchJson(`${BASE}/${BUSINESS}.json?$select=business_id,name,address,city,postal_code,latitude,longitude&$limit=50000`),
-      fetchJson(`${BASE}/${INSPECTIONS}.json?$select=business_id,inpsection_id,date,score,result,type&$order=date DESC&$limit=200000`),
+      fetchJson(`${BASE}/${BUSINESS}.json?$select=business_id,name,address,city,postal_code,latitude,longitude&$limit=50000`, { timeout: 60000 }),
+      downloadInspections(),
     ]);
+    // Never let an empty or half-published dataset replace a good cached copy.
+    if (biz.length < 1000 || insp.length < 1000) throw new Error('Santa Clara County returned an incomplete dataset');
     const byBiz = {};
     for (const r of insp) {
       const list = byBiz[r.business_id] || (byBiz[r.business_id] = []);
       if (list.length < KEEP_INSPECTIONS) {
-        list.push([r.date, r.score != null ? Number(r.score) : null, r.result || null, r.type || '', r.inpsection_id]);
+        list.push([r.date, r.score != null ? Number(r.score) : null, r.result || null, r.type || '', r.id]);
       }
     }
     return {
@@ -62,14 +87,19 @@
   function buildIndex(data) {
     const cands = [];
     const postings = new Map();
+    const byNumber = new Map(); // house number -> facilities
     for (const b of data.biz) {
-      const tokens = M.nameTokens(b[1]);
-      const cand = {
-        id: b[0], name: b[1], address: b[2], city: b[3], zip: b[4], lat: b[5], lng: b[6],
-        tokens, addr: M.parseAddress(b[2]), cityTokens: M.plainTokens(b[3]),
-      };
+      const latest = (data.insp[b[0]] || [])[0];
+      const cand = M.prepare({
+        id: b[0], name: b[1], address: b[2], city: b[3], zip: b[4], lat: b[5], lng: b[6], last: latest ? latest[0] : '',
+      });
       const i = cands.push(cand) - 1;
-      for (const t of new Set(tokens)) {
+      if (cand.addr.num) {
+        const same = byNumber.get(cand.addr.num);
+        if (same) same.push(i);
+        else byNumber.set(cand.addr.num, [i]);
+      }
+      for (const t of new Set(cand.variants.flatMap((v) => v.tokens))) {
         const p = postings.get(t);
         if (p) p.push(i);
         else postings.set(t, [i]);
@@ -78,9 +108,11 @@
     const n = cands.length;
     const weight = (t) => {
       const p = postings.get(t);
-      return Math.log(1 + n / (p ? p.length : 1));
+      // A word the county has never recorded is probably app-side decoration, so
+      // don't let it outweigh genuinely rare words that do match.
+      return Math.log(1 + n / (p ? p.length : 5));
     };
-    return { cands, postings, weight };
+    return { cands, postings, byNumber, weight };
   }
 
   async function refresh() {
@@ -182,28 +214,26 @@
   function candidateIds(q, idx) {
     // Very common tokens ("RESTAURANT") are skipped; they can't carry a match alone.
     const ids = new Set();
-    for (const t of q.tokens) {
+    for (const t of new Set(q.variants.flatMap((v) => v.tokens))) {
       for (const [u, p] of idx.postings) {
         if (p.length <= COMMON_DF && M.tokSim(t, u) > 0) for (const i of p) ids.add(i);
       }
     }
+    // Whoever is registered at the restaurant's own address is always worth a look.
+    if (q.addr && q.addr.num) for (const i of idx.byNumber.get(q.addr.num) || []) ids.add(i);
     return ids;
   }
 
   async function lookup(q) {
     const idx = await ensureIndex();
-    let scored = [];
-    for (const i of candidateIds(q, idx)) {
-      const cand = idx.cands[i];
-      scored.push({ cand, score: M.scoreCandidate(q, cand, idx.weight) });
+    const score = (cand) => ({ cand, score: M.scoreCandidate(q, cand, idx.weight) });
+    let decision = M.decide([...candidateIds(q, idx)].map((i) => score(idx.cands[i])), q);
+    if (!decision || !decision.matches.length || decision.byAddress) {
+      // Nothing shares a word ("PHOHANOI" vs "PHO HA NOI"): fall back to a full scan.
+      const wide = M.decide(idx.cands.map(score), q);
+      if (wide && (wide.matches.length || !decision)) decision = wide;
     }
-    let decision = M.decide(scored);
-    if (!decision) {
-      // Nothing shares a token ("PHOHANOI" vs "PHO HA NOI"): fall back to a full scan.
-      scored = idx.cands.map((cand) => ({ cand, score: M.scoreCandidate(q, cand, idx.weight) }));
-      decision = M.decide(scored);
-    }
-    if (!decision) return null;
+    if (!decision || !decision.matches.length) return decision;
     const matches = decision.matches.map((m) => summarize(m.cand, m.score));
     if (!decision.ambiguous) await addViolations(matches[0]);
     return { ...decision, matches };
@@ -232,9 +262,16 @@
     agency: 'Santa Clara County Dept. of Environmental Health',
     url: 'https://services.sccgov.org/facilityinspection',
     scale: 'Placard: green = pass, yellow = conditional pass, red = closed. Score out of 100, higher is better.',
+    cities: CITIES,
+    notCities: NOT_HERE,
+    canonCity: (c) => c,
+    // City and ZIP are exact; the box is only for when neither is known.
     covers(loc) {
-      if (loc.lat != null) return loc.lat > 36.89 && loc.lat < 37.49 && loc.lng > -122.21 && loc.lng < -121.2;
-      return (!loc.state || loc.state === 'CA' || loc.state === 'CALIFORNIA') && CITIES.has(loc.city);
+      if (loc.state && loc.state !== 'CA' && loc.state !== 'CALIFORNIA') return false;
+      if (loc.city && CITIES.has(loc.city)) return true;
+      if (loc.city && NOT_HERE.has(loc.city)) return false;
+      if (loc.zip) return ZIPS.test(loc.zip);
+      return loc.lat != null && loc.lat > 36.89 && loc.lat < 37.49 && loc.lng > -122.21 && loc.lng < -121.2;
     },
     lookup,
     ensureIndex,

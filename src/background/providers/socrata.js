@@ -9,30 +9,28 @@
   // "McDonald's" searches for MCDONALD and still hits "MCDONALD'S".
   function likeTerms(name) {
     const pieces = String(name || '')
+      .replace(/[™®©℠]/g, '')
       .normalize('NFKD')
-      .replace(/[̀-ͯ]/g, '')
+      .replace(/[\u0300-\u036f]/g, '')
       .toUpperCase()
       .split(/[^A-Z0-9]+/)
-      .filter((p) => p.length >= 3 && !/^\d+$/.test(p));
-    const distinctive = pieces.filter((p) => !M.GENERIC.has(p) && p !== 'THE' && p !== 'AND');
+      .filter((p) => p.length >= 3 && !/^\d+$/.test(p))
+      // "Joes" has to find "JOE'S", and "Tacos" "TACO".
+      .map((p) => (p.length >= 4 && p.endsWith('S') && !p.endsWith('SS') ? p.slice(0, -1) : p));
+    const distinctive = pieces.filter((p) => !M.GENERIC.has(p) && !M.GENERIC.has(`${p}S`) && p !== 'THE' && p !== 'AND');
     const pool = distinctive.length ? distinctive : pieces;
     return [...new Set(pool)].sort((a, b) => b.length - a.length).slice(0, 2);
   }
 
   function makeProvider(cfg) {
-    async function query(q, locClause) {
-      const terms = likeTerms(q.name);
-      if (!terms.length) return [];
-      const where = terms.map((t) => `upper(${cfg.nameField}) like '%${t}%'`);
-      if (locClause) where.push(locClause);
-      const url =
+    const query = (clauses, limit) =>
+      RH.fetchJson(
         `https://${cfg.domain}/resource/${cfg.dataset}.json` +
-        `?$where=${encodeURIComponent(where.join(' AND '))}` +
-        `&$order=${encodeURIComponent(`${cfg.dateField} DESC`)}&$limit=1500`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`${cfg.label} data request failed (${res.status})`);
-      return res.json();
-    }
+          `?$where=${encodeURIComponent(clauses.join(' AND '))}` +
+          `&$order=${encodeURIComponent(`${cfg.dateField} DESC`)}&$limit=${limit || 1500}`,
+        { label: `${cfg.label} data` }
+      );
+    const nameClauses = (terms) => terms.map((t) => `upper(${cfg.nameField}) like '%${t}%'`);
 
     function group(rows) {
       const byBiz = new Map();
@@ -42,8 +40,7 @@
         let b = byBiz.get(r.bizId);
         if (!b) {
           b = {
-            id: r.bizId, name: r.name, address: r.address, city: r.city, lat: r.lat, lng: r.lng,
-            tokens: M.nameTokens(r.name), addr: M.parseAddress(r.address), cityTokens: M.plainTokens(r.city),
+            ...M.prepare({ id: r.bizId, name: r.name, address: r.address, city: r.city, zip: r.zip, lat: r.lat, lng: r.lng, last: r.date }),
             inspections: new Map(),
           };
           byBiz.set(r.bizId, b);
@@ -54,6 +51,7 @@
           insp = { date: r.date, type: r.type, tier: r.tier, label: r.label, score: r.score, scoreText: r.scoreText, violations: [] };
           b.inspections.set(key, insp);
         }
+        if (r.date > b.last) b.last = r.date;
         for (const v of r.violations || []) insp.violations.push(v);
       }
       return [...byBiz.values()];
@@ -81,16 +79,30 @@
     }
 
     async function lookup(q) {
-      let rows = [];
-      if (q.lat != null && cfg.geoField) {
-        rows = await query(q, `within_circle(${cfg.geoField}, ${q.lat}, ${q.lng}, 400)`);
-      } else if (q.zip && cfg.zipField) {
-        rows = await query(q, `${cfg.zipField}='${q.zip.replace(/\D/g, '')}'`);
+      const terms = likeTerms(q.name).length ? likeTerms(q.name) : likeTerms(q.slug.join(' '));
+      const decide = (rows) => M.decide(group(rows).map((cand) => ({ cand, score: M.scoreCandidate(q, cand) })), q);
+      const usable = (d) => d && d.matches.length && !d.byAddress;
+      const near = (m) => `within_circle(${cfg.geoField}, ${q.lat}, ${q.lng}, ${m})`;
+      const hasGeo = q.lat != null && !!cfg.geoField;
+      const inZip = q.zip && cfg.zipField ? (cfg.zipIsNumber ? `${cfg.zipField}=${q.zip}` : `starts_with(${cfg.zipField}, '${q.zip}')`) : null;
+
+      let decision = null;
+      if (terms.length && (hasGeo || inZip)) {
+        // Narrowing is only an optimization; if it fails, the wider search still answers.
+        const rows = await query([...nameClauses(terms), hasGeo ? near(400) : inZip]).catch(() => []);
+        decision = decide(rows);
       }
-      if (!rows.length) rows = await query(q, null);
-      const scored = group(rows).map((cand) => ({ cand, score: M.scoreCandidate(q, cand) }));
-      const decision = M.decide(scored);
-      if (!decision) return null;
+      if (!usable(decision)) {
+        // Widen two ways at once: this name anywhere, and any name at this address.
+        const wider = [];
+        if (terms.length) wider.push(query(nameClauses(terms)));
+        if (hasGeo) wider.push(query([near(75)], 3000).catch(() => []));
+        const rows = (await Promise.all(wider)).flat();
+        decision = decide(rows) || decision;
+      }
+      if (!decision && terms.length > 1) decision = decide(await query(nameClauses(terms.slice(0, 1))));
+      if (!decision || !decision.matches.length) return decision;
+
       let matches = decision.matches.map((m) => summarize(m.cand, m.score));
       if (decision.ambiguous) {
         // These feeds keep closed locations forever; drop rivals last inspected
@@ -99,13 +111,15 @@
         const newest = Math.max(...matches.map(year));
         matches = matches.filter((m) => year(m) >= newest - 3);
       }
-      const ambiguous = matches.length > 1;
-      return { ...decision, ambiguous, totalPeers: ambiguous ? decision.totalPeers : 1, matches };
+      const ambiguous = matches.length > 1 || !!decision.byAddress;
+      const settled = decision.ambiguous && !ambiguous; // only one of them is still open
+      const confidence = settled && matches[0].match.name >= 0.9 && !q.regionDoubt ? 'high' : decision.confidence;
+      return { ...decision, ambiguous, confidence, totalPeers: matches.length > 1 ? decision.totalPeers : 1, matches };
     }
 
     return {
       id: cfg.id, label: cfg.label, agency: cfg.agency, url: cfg.url, scale: cfg.scale,
-      covers: cfg.covers, lookup,
+      covers: cfg.covers, cities: cfg.cities, canonCity: cfg.canonCity || ((c) => c), lookup,
     };
   }
 
@@ -113,7 +127,17 @@
   const num = (v) => (v != null && isFinite(Number(v)) ? Number(v) : null);
   const inBox = (loc, s, n, w, e) => loc.lat > s && loc.lat < n && loc.lng > w && loc.lng < e;
 
-  const NYC_ZIP = /^(100|101|102|103|104|111|112|113|114|116)/;
+  const inState = (loc, ...names) => !loc.state || names.includes(loc.state);
+
+  const NYC_ZIP = /^(100|101|102|103|104|111|112|113|114|116|1100[145])/;
+  // City as written in addresses and URLs -> borough, which is what the city records.
+  const BOROUGH = {
+    'NEW YORK': 'MANHATTAN', 'NEW YORK CITY': 'MANHATTAN', NYC: 'MANHATTAN', MANHATTAN: 'MANHATTAN', BROOKLYN: 'BROOKLYN',
+    BRONX: 'BRONX', 'THE BRONX': 'BRONX', 'STATEN ISLAND': 'STATEN ISLAND', QUEENS: 'QUEENS',
+  };
+  for (const n of ['ASTORIA', 'LONG ISLAND CITY', 'FLUSHING', 'FOREST HILLS', 'ELMHURST', 'EAST ELMHURST', 'JACKSON HEIGHTS',
+    'REGO PARK', 'BAYSIDE', 'FRESH MEADOWS', 'KEW GARDENS', 'OZONE PARK', 'HOWARD BEACH', 'MASPETH', 'MIDDLE VILLAGE',
+    'WHITESTONE', 'COLLEGE POINT', 'FAR ROCKAWAY', 'WOODHAVEN']) BOROUGH[n] = 'QUEENS';
   function nycTier(grade, score) {
     if (grade === 'A') return { tier: 'good', label: 'GRADE A' };
     if (grade === 'B') return { tier: 'warn', label: 'GRADE B' };
@@ -141,14 +165,17 @@
       zipField: 'zipcode',
       hasViolations: true,
       businessUrl: (id) => `https://a816-health.nyc.gov/ABCEatsRestaurants/#!/Search/${encodeURIComponent(id)}`,
-      covers: (loc) => (loc.lat != null ? inBox(loc, 40.47, 40.93, -74.27, -73.68) : !!loc.zip && NYC_ZIP.test(loc.zip) && (!loc.state || loc.state === 'NY' || loc.state === 'NEW YORK')),
+      cities: Object.keys(BOROUGH),
+      canonCity: (c) => BOROUGH[c] || c,
+      covers: (loc) => inState(loc, 'NY', 'NEW YORK') &&
+        (loc.zip ? NYC_ZIP.test(loc.zip) : loc.city && BOROUGH[loc.city] ? true : loc.lat != null && inBox(loc, 40.47, 40.93, -74.27, -73.68)),
       toRecord(r) {
         const date = day(r.inspection_date);
         if (!date || date.startsWith('1900')) return null; // placeholder for never-inspected
         const score = num(r.score);
         const t = nycTier(r.grade, score);
         return {
-          bizId: r.camis, name: r.dba, address: `${r.building || ''} ${r.street || ''}`.trim(), city: r.boro || '',
+          bizId: r.camis, name: r.dba, address: `${r.building || ''} ${r.street || ''}`.trim(), city: r.boro || '', zip: r.zipcode || '',
           lat: num(r.latitude), lng: num(r.longitude), date, type: r.inspection_type || '',
           tier: t.tier, label: t.label, score, scoreText: score != null ? `${score} violation pts` : null,
           violations: r.violation_description
@@ -169,8 +196,11 @@
       dateField: 'inspection_date',
       geoField: 'location',
       zipField: 'zip',
+      zipIsNumber: true,
       hasViolations: true,
-      covers: (loc) => (loc.lat != null ? inBox(loc, 41.64, 42.03, -87.95, -87.52) : loc.city === 'CHICAGO'),
+      cities: ['CHICAGO'],
+      covers: (loc) => inState(loc, 'IL', 'ILLINOIS') &&
+        (loc.city ? loc.city === 'CHICAGO' : loc.lat != null && inBox(loc, 41.64, 42.03, -87.95, -87.52)),
       toRecord(r) {
         const res = String(r.results || '');
         const t =
@@ -190,7 +220,7 @@
         return {
           // License numbers change on renewal/ownership; name + address is the stable identity.
           bizId: `${M.clean(r.dba_name)}|${M.clean(r.address)}`, name: r.aka_name && r.aka_name.length > 2 ? r.aka_name : r.dba_name,
-          address: (r.address || '').trim(), city: r.city || 'Chicago', lat: num(r.latitude), lng: num(r.longitude),
+          address: (r.address || '').trim(), city: r.city || 'Chicago', zip: r.zip || '', lat: num(r.latitude), lng: num(r.longitude),
           date: day(r.inspection_date), type: r.inspection_type || '', tier: t.tier, label: t.label,
           score: null, scoreText: null, violations,
         };
@@ -209,7 +239,9 @@
       geoField: 'georeferenct', // sic
       zipField: 'zip_code',
       hasViolations: false,
-      covers: (loc) => (loc.lat != null ? inBox(loc, 30.05, 30.65, -98.1, -97.4) : loc.city === 'AUSTIN' && (!loc.state || loc.state === 'TX' || loc.state === 'TEXAS')),
+      cities: ['AUSTIN'],
+      covers: (loc) => inState(loc, 'TX', 'TEXAS') &&
+        (loc.city === 'AUSTIN' || (loc.lat != null && inBox(loc, 30.05, 30.65, -98.1, -97.4))),
       toRecord(r) {
         const score = num(r.score);
         const t =
@@ -219,7 +251,7 @@
           : { tier: 'bad', label: 'FAILING' };
         return {
           bizId: r.facility_id, name: r.restaurant_name, address: String(r.address || '').split(/\s{2,}|\n|,/)[0].replace(/\s+(Travis County|Austin).*$/i, ''),
-          city: 'Austin', lat: num(r.lat), lng: num(r.lng), date: day(r.inspection_date),
+          city: 'Austin', zip: r.zip_code || '', lat: num(r.lat), lng: num(r.lng), date: day(r.inspection_date),
           type: r.process_description || '', tier: t.tier, label: t.label,
           score, scoreText: score != null ? `${score} / 100` : null, violations: [],
         };

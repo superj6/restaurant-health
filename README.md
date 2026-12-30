@@ -47,19 +47,32 @@ updating (2019 and 2024), and King County's now requires a login, so they're not
 
 ## How matching works
 
-Ordering apps show a brand name; health departments record a legal name plus
-store number. `src/background/matcher.js` scores name similarity (IDF-weighted
-token overlap, with a character-bigram fallback) and then looks for location evidence:
+**Finding the restaurant on the page.** `src/content/sites.js` recognizes store URLs
+(all of DoorDash's forms count as one store: `/store/name-city-123/`, `/store/123/456/`,
+`/convenience/store/123/`; menu-item links are ignored). Text on the card that agrees
+with the words in the URL is taken as the name, so promo lines and cuisine labels
+aren't mistaken for it.
 
-1. address fragments in the card name or URL slug (`…-369-s-winchester-blvd`),
-2. if still unsure, the restaurant page's `schema.org` JSON-LD address (fetched in
-   the background, only on hover, cached; can be turned off in options),
-3. your saved location, used only to order otherwise-equal chain branches.
+**Finding its address.** Used in this order:
 
-If it still can't tell branches apart it lists them rather than guessing, and
-anything short of a confident match is labelled as such.
+1. an address in the card name or URL (`…-369-s-winchester-blvd`, `(Story Rd)`),
+2. the city DoorDash puts at the end of its URLs,
+3. if that doesn't settle it, the restaurant's page (fetched in the background, only
+   on hover, cached; can be turned off in options). `src/content/extract.js` reads
+   schema.org JSON-LD, Next.js streamed data (`self.__next_f`) and `__NEXT_DATA__`, and
+   accepts an address only if it's attached to that store's id or name — those pages
+   also contain *your* delivery address. If the site refuses the request, it isn't
+   asked again for 10 minutes,
+4. your saved location, used only to order otherwise-equal chain branches.
 
-The restaurant's region decides which data source is queried; with no address
+**Finding the record.** `src/background/matcher.js` scores name similarity (IDF-weighted
+token overlap, with a character-bigram fallback, and allowances for how departments write
+names: `KFC/A&W`, `LONG HOUSE, THE`, `Taco Bell - 24783`) and combines it with the location
+evidence. When the restaurant's address is known, a record somewhere else is never
+shown as its rating. Outcomes it can't settle are listed or labelled, not guessed:
+several branches, other names registered at the same address, name-only matches.
+
+The restaurant's address or URL city decides which data source is queried; with neither
 known it assumes your saved location's region, then the default region (Santa Clara County).
 
 ## Privacy
@@ -71,12 +84,15 @@ local extension storage and is never sent anywhere.
 ## Development
 
 ```
-node test/live.js [scc|nyc|chicago|austin]   # matching against the live APIs
-node test/e2e.js                              # real headless Firefox + fixture page → screenshots in test/out/
-npx web-ext@7 lint --ignore-files "test/**"  # (latest web-ext needs Node 20+)
+node --test test/unit.js                      # offline: URLs, names, addresses, matching
+node test/live.js [scc|nyc|chicago|austin]    # expected matches against the live APIs
+node test/e2e.js                              # real headless Firefox + fixture pages; screenshots in test/out/
+npx web-ext@7 lint --ignore-files "test/**"   # (latest web-ext needs Node 20+)
 ```
 
-`test/e2e.js` needs `firefox`, `geckodriver`, and `zip` on the PATH.
+`test/e2e.js` needs `firefox`, `geckodriver`, and `zip` on the PATH. DoorDash blocks
+automated access, so its fixtures are modelled on public descriptions of the site's
+markup rather than captured pages; check a real page after changing detection.
 
 Site detection (`src/content/sites.js`) keys off store-URL shapes rather than CSS
 classes, so it should survive site redesigns; if a site changes its URL scheme,

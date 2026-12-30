@@ -148,21 +148,27 @@
             `${fmtDate(i.date)}${i.score != null ? ` · ${i.score}` : ''}`)))));
     }
 
-    const caveat = res.confidence === 'high' ? null
-      : `${res.confidence === 'medium' ? 'Probable' : 'Uncertain'} match for “${res.query}” — check the address. `;
+    const caveat = res.confidence !== 'high'
+      ? `${res.confidence === 'medium' ? 'Probable' : 'Uncertain'} match for “${res.query}” — check the address. `
+      : res.verified ? null : 'Matched by name only — check the address. ';
     out.push(footer(res, caveat, m.url));
     return out;
   }
 
   function renderAmbiguous(res) {
     const more = res.totalPeers > res.matches.length ? ` (showing ${res.matches.length} of ${res.totalPeers})` : '';
+    const sameName = new Set(res.matches.map((m) => m.business.name)).size === 1;
+    const lead = res.byAddress
+      ? [`No record under the name “${res.query}”`, `Registered at this address${more} — it may share this kitchen or use another name:`]
+      : [`“${res.query}” has several possible matches`, res.refining ? 'Finding which one this is…' : `Couldn't tell which one this is${more}.`];
     return [
-      h('div', { class: 'name', text: `“${res.query}” has several locations` }),
-      h('div', { class: 'muted', text: res.refining ? 'Finding which one this is…' : `Couldn't tell which one this is${more}.` }),
+      h('div', { class: 'name', text: lead[0] }),
+      h('div', { class: 'muted', text: lead[1] }),
       h('div', { class: 'section' }, res.matches.map((m) =>
         h('div', { class: 'row' },
           h('div', { class: 'grow' },
-            h('div', { text: addressLine(m.business) }),
+            sameName ? null : h('div', { text: m.business.name }),
+            h('div', { class: sameName ? null : 'muted', text: addressLine(m.business) }),
             h('div', { class: 'muted', text: [m.score && m.score.text, fmtDate(m.rating.date), distanceText(m)].filter(Boolean).join(' · ') })),
           h('span', { class: `pill ${m.rating.tier}`, text: m.rating.label })))),
       footer(res, res.refining || res.locationKnown ? null : 'Set your location in the extension options to sort by distance. '),
@@ -178,6 +184,15 @@
       h('span', { class: 'hint', text: ' · Shift to pin' }));
   }
 
+  function notFoundText(res) {
+    const region = res.provider ? ` in ${res.provider.label}` : '';
+    if (res.elsewhere) {
+      const n = res.elsewhere === 1 ? 'a record' : `${res.elsewhere} records`;
+      return `There ${res.elsewhere === 1 ? 'is' : 'are'} ${n} for “${res.query}”${region}, but not at ${res.address || "this restaurant's address"}.`;
+    }
+    return `Nothing matching “${res.query}”${region}. It may operate under a different legal name.`;
+  }
+
   function render(res) {
     switch (res.status) {
       case 'loading':
@@ -187,9 +202,7 @@
       case 'notfound':
         return [
           h('div', { class: 'name', text: 'No inspection record found' }),
-          h('div', { class: 'muted', text: res.refining
-            ? `Checking where “${res.query}” is…`
-            : `Nothing matching “${res.query}”${res.provider ? ` in ${res.provider.label}` : ''}. It may operate under a different legal name.` }),
+          h('div', { class: 'muted', text: res.refining ? `Checking where “${res.query}” is…` : notFoundText(res) }),
         ];
       case 'nocoverage':
         return [
@@ -204,8 +217,12 @@
     }
   }
 
+  let lastRect = null;
+
   function place(anchorEl) {
-    const r = anchorEl.getBoundingClientRect();
+    // The page may have re-rendered the card away while we were looking it up.
+    const r = anchorEl.isConnected || !lastRect ? anchorEl.getBoundingClientRect() : lastRect;
+    lastRect = r;
     const w = tip.offsetWidth;
     const hgt = tip.offsetHeight;
     const vw = document.documentElement.clientWidth;

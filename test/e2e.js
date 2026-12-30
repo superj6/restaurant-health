@@ -1,8 +1,9 @@
 // End-to-end check in real Firefox: node test/e2e.js [outDir]
-// Serves a fixture that mimics ordering-site markup, installs a copy of the
-// extension patched to also run on localhost, hovers each card with real
-// pointer events, and saves screenshots (the tooltip's shadow root is closed,
-// so screenshots are how the result is inspected).
+// Serves pages that mimic DoorDash's markup, installs a copy of the extension
+// patched to run on localhost (and with its tooltip readable from the page),
+// moves a real pointer over things, and checks what the tooltip says.
+// Screenshots go to outDir. The fixtures are modelled on descriptions of
+// DoorDash's pages, not captured from it.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -15,27 +16,41 @@ const PORT = 8377;
 const DRIVER = 'http://127.0.0.1:4455';
 
 const FIXTURE = `<!doctype html><meta charset="utf-8"><title>fixture</title>
-<style>body{font:14px sans-serif;margin:24px;max-width:560px} .grid{display:grid;grid-template-columns:repeat(2,250px);gap:20px}
+<style>body{font:14px sans-serif;margin:24px;max-width:560px} .grid{display:grid;grid-template-columns:repeat(2,250px);gap:14px}
 .card{display:block;border:1px solid #ccc;border-radius:10px;padding:10px;color:inherit;text-decoration:none;position:relative}
-.ph{height:70px;background:#ddd;border-radius:6px;margin-bottom:8px}.ov{position:absolute;inset:0}</style>
+.card a{color:inherit;text-decoration:none} .ph{display:block;height:30px;background:#ddd;border-radius:6px;margin-bottom:8px}.ov{position:absolute;inset:0}
+#carousel{width:200px;height:30px;overflow:auto;white-space:nowrap}</style>
+<header>Delivering to <span>1 Private Home Way, San Jose, CA 95112</span></header>
 <div class="grid">
-  <a id="single" class="card" data-anchor-id="StoreCard" href="/store/orenchi-ramen-los-altos-12345/"><div class="ph"></div>
-    <span>Sponsored</span><br><span data-telemetry-id="store.name">Orenchi Ramen</span><br><span>4.7 (2k+) • 1.2 mi • 25 min</span></a>
-  <a id="chain" class="card" href="/store/chipotle-mexican-grill-24680/"><div class="ph"></div>
+  <div class="card" data-anchor-id="StoreCard"><a href="/store/12345/678/?event_type=promo"><span class="ph"></span></a>
+    <span>Buy 1, get 1 free</span><br><a href="/store/orenchi-ramen-los-altos-12345/"><span id="single">Orenchi Ramen</span></a><br>
+    <span>4.7 (2k+) • 1.2 mi • 25 min</span> <a href="/store/12345/item/9">Tonkotsu</a></div>
+  <a id="chain" class="card" href="/store/chipotle-mexican-grill-24680/"><span class="ph"></span>
     <span>Chipotle Mexican Grill</span><br><span>4.5 (900+) • 3.0 mi • 30 min</span></a>
-  <div class="card"><a class="ov" href="/store/pho-ha-noi/AbC123"></a><div class="ph"></div>
+  <div class="card"><a class="ov" href="/store/777001/"></a><span class="ph"></span>
     <h3 id="overlay" style="margin:0">Pho Ha Noi</h3><span>$0 Delivery Fee • 20 min</span></div>
-  <a id="missing" class="card" href="/store/zzyzx-nonexistent-bistro-777/"><div class="ph"></div>
+  <div class="card" data-testid="card.store" role="link" tabindex="0"><span class="ph"></span>
+    <span>Sponsored</span><br><span id="nolink">Taqueria La Bamba</span><br><span>4.6 (300+)</span></div>
+  <a id="missing" class="card" href="/store/zzyzx-nonexistent-bistro-777/"><span class="ph"></span>
     <span>Zzyzx Nonexistent Bistro</span><br><span>New • 2.0 mi</span></a>
-</div>`;
+  <a id="outside" class="card" href="/store/burger-king-fremont-888/"><span class="ph"></span><span>Burger King</span></a>
+  <a id="blocked" class="card" href="/store/chipotle-mexican-grill-403403/"><span class="ph"></span><span>Chipotle Mexican Grill</span></a>
+</div><div id="carousel"><div style="width:900px">other restaurants</div></div>`;
 
-const STORE_PAGE = (name, addr) => `<!doctype html><title>${name}</title>
-<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@type': 'Restaurant', name, address: { '@type': 'PostalAddress', ...addr.address }, geo: addr.geo })}</script>
-<h1 id="title">${name}</h1>`;
+const ld = (name, a) => `<script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@type': 'Restaurant', name, address: { '@type': 'PostalAddress', streetAddress: a.street, addressLocality: a.city, addressRegion: a.state, postalCode: a.zipCode }, geo: { latitude: a.lat, longitude: a.lng } })}</script>`;
+// Streamed the way Next.js does it: one row, split over two script tags.
+const flight = (id, name, address) => {
+  const customer = { consumer: { id: '1', defaultAddress: { street: '1 Private Home Way', city: 'San Jose', state: 'CA', zipCode: '95112', lat: 37.35, lng: -121.88 } } };
+  const row = `7:${JSON.stringify(['$', '$L8', null, { ...customer, storeHeader: { id, name, address } }])}\n`;
+  return [row.slice(0, 90), row.slice(90)].map((t) => `<script>(self.__next_f=self.__next_f||[]);self.__next_f.push([1,${JSON.stringify(t)}])</script>`).join('');
+};
+const GREAT_MALL = { street: '246 Great Mall Dr', city: 'Milpitas', state: 'CA', zipCode: '95035', lat: 37.4157, lng: -121.8977 };
+const CARMINE = { street: '7 Carmine St', city: 'New York', state: 'NY', zipCode: '10014', lat: 40.7306, lng: -74.0021 };
+const page = (name, data, body = '') => `<!doctype html><meta charset="utf-8"><title>${name} | DoorDash</title>${data}<main><h1 id="title" style="width:300px">${name}</h1>${body}</main>`;
 
 const STORES = {
-  'chipotle-mexican-grill-24680': ['Chipotle Mexican Grill', { address: { streetAddress: '246 Great Mall Dr', addressLocality: 'Milpitas', addressRegion: 'CA', postalCode: '95035' }, geo: { latitude: 37.4157, longitude: -121.8977 } }],
-  'joes-pizza-555': ["Joe's Pizza", { address: { streetAddress: '7 Carmine St', addressLocality: 'New York', addressRegion: 'NY', postalCode: '10014' }, geo: { latitude: 40.7306, longitude: -74.0021 } }],
+  24680: page('Chipotle Mexican Grill', flight('24680', 'Chipotle Mexican Grill', GREAT_MALL)),
+  555: page("Joe's Pizza", ld("Joe's Pizza", CARMINE), '<a id="item" href="/store/555/item/42">Cheese Pizza</a>'),
 };
 
 async function wd(method, url, body) {
@@ -57,14 +72,18 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   fs.writeFileSync(manifestPath, JSON.stringify(manifest));
   const sitesPath = path.join(build, 'src/content/sites.js');
   fs.writeFileSync(sitesPath, fs.readFileSync(sitesPath, 'utf8').replace('(doordash\\.com|trycaviar\\.com)$', '(doordash\\.com|trycaviar\\.com|localhost)$'));
+  const tipPath = path.join(build, 'src/content/tooltip.js');
+  fs.writeFileSync(tipPath, fs.readFileSync(tipPath, 'utf8').replace("mode: 'closed'", "mode: 'open'"));
   const xpi = path.join(build, 'ext.xpi');
   execFileSync('zip', ['-qr', xpi, '.'], { cwd: build });
 
+  const fetched = [];
   const server = http.createServer((req, res) => {
-    const m = /^\/store\/([^/]+)/.exec(req.url);
+    const m = /^\/store\/(?:[^/?]*-)?(\d+)/.exec(req.url);
     res.setHeader('content-type', 'text/html; charset=utf-8');
-    if (m && STORES[m[1]]) res.end(STORE_PAGE(...STORES[m[1]]));
-    else if (m) res.end('<!doctype html><h1>no structured data here</h1>');
+    if (m) fetched.push(m[1]);
+    if (m && m[1] === '403403') res.writeHead(403).end('Just a moment...');
+    else if (m) res.end(STORES[m[1]] || '<!doctype html><h1>no structured data here</h1>');
     else res.end(FIXTURE);
   }).listen(PORT);
 
@@ -76,27 +95,69 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     sessionId = session.sessionId;
     const s = `/session/${sessionId}`;
     await wd('POST', `${s}/moz/addon/install`, { addon: fs.readFileSync(xpi).toString('base64'), temporary: true });
-    await sleep(6000); // let the county index download
 
-    async function hoverShot(selector, file, waitMs) {
-      const el = await wd('POST', `${s}/element`, { using: 'css selector', value: selector });
-      const id = Object.values(el)[0];
-      await wd('POST', `${s}/actions`, { actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [
-        { type: 'pointerMove', origin: 'viewport', x: 900, y: 600, duration: 0 },
-        { type: 'pointerMove', origin: { 'element-6066-11e4-a52e-4f735466cecf': id }, x: 0, y: 0, duration: 100 },
-      ] }] });
-      await sleep(waitMs || 3000);
+    const js = (script, ...args) => wd('POST', `${s}/execute/sync`, { script, args });
+    const tip = () => js(`const h = document.querySelector('[data-restaurant-health]'); const t = h && h.shadowRoot.querySelector('.tip');
+      return t && !t.hidden ? t.innerText.replace(/\\s+/g, ' ') : '';`);
+    const move = async (selector) => {
+      const actions = [{ type: 'pointerMove', origin: 'viewport', x: 940, y: 640, duration: 0 }];
+      if (selector) {
+        const el = await wd('POST', `${s}/element`, { using: 'css selector', value: selector });
+        actions.push({ type: 'pointerMove', origin: el, x: 0, y: 0, duration: 60 });
+      }
+      await wd('POST', `${s}/actions`, { actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions }] });
+    };
+    const open = (p) => wd('POST', `${s}/url`, { url: `http://localhost:${PORT}${p}` });
+
+    let failed = 0;
+    let shot = 0;
+    async function report(label, pass, text) {
+      if (!pass) failed++;
+      const file = `${String(++shot).padStart(2, '0')}-${label.replace(/\W+/g, '-')}.png`;
       fs.writeFileSync(path.join(OUT, file), Buffer.from(await wd('GET', `${s}/screenshot`), 'base64'));
-      console.log('saved', file);
+      console.log(`${pass ? 'ok  ' : 'FAIL'} ${label}\n     ${text.slice(0, 190) || '(no tooltip)'}`);
+    }
+    // Hovers, then waits until the tooltip matches (or for `want` null, stays away).
+    async function hover(label, selector, want, wait = 9000) {
+      await move(null);
+      await sleep(250);
+      await move(selector);
+      if (!want) {
+        await sleep(1200);
+        const text = await tip();
+        return report(label, !text, text);
+      }
+      let text = '';
+      for (const end = Date.now() + wait; Date.now() < end; await sleep(150)) if (want.test((text = await tip()))) break;
+      return report(label, want.test(text), text);
     }
 
-    await wd('POST', `${s}/url`, { url: `http://localhost:${PORT}/` });
-    await hoverShot('#single', '1-single.png');
-    await hoverShot('#chain', '2-chain-resolved-by-store-page.png', 4000);
-    await hoverShot('#overlay', '3-overlay-link-ambiguous.png');
-    await hoverShot('#missing', '4-not-found.png');
-    await wd('POST', `${s}/url`, { url: `http://localhost:${PORT}/store/joes-pizza-555/` });
-    await hoverShot('#title', '5-store-page-nyc.png', 4000);
+    await open('/');
+    await hover('one card, several links to the store', '#single', /ORENCHI RAMEN 170 STATE/, 30000); // includes the first county download
+    await js("document.querySelector('#carousel').scrollLeft = 200");
+    await sleep(500);
+    await report('unrelated carousel scrolling keeps the tooltip', /ORENCHI/.test(await tip()), await tip());
+    await hover('chain branch found through streamed page data', '#chain', /246 GREAT MALL DR(?!.*several)/);
+    await hover('overlay link with an id-only URL', '#overlay', /several possible matches Couldn't tell.*1228 S ABEL/);
+    await hover('card without any link', '#nolink', /LA BAMBA TAQUERIA/);
+    await hover('unknown restaurant', '#missing', /Nothing matching “Zzyzx Nonexistent Bistro”/);
+    await hover('restaurant outside the county', '#outside', /Fremont isn't covered/);
+    await hover('site refuses the background request', '#blocked', /several possible matches Couldn't tell/);
+    await js(`const a = document.querySelector('#chain'); a.setAttribute('href', '/store/in-n-out-burger-sunnyvale-9001/'); a.querySelectorAll('span')[1].textContent = 'In-N-Out Burger';`);
+    await hover('a card reused for another restaurant', '#chain', /604 E EL CAMINO/);
+    await js('document.querySelector("#chain").remove()');
+    await sleep(700);
+    await report('tooltip goes away with its card', !/604 E EL CAMINO/.test(await tip()), await tip());
+
+    await open('/store/joes-pizza-new-york-555/');
+    await hover('store page in New York', '#title', /JOE'S PIZZA 7 CARMINE/);
+    await hover('menu item is not a restaurant', '#item', null);
+    // In-app navigation: new URL and title, but the page data still describes Joe's.
+    await js(`history.pushState({}, '', '/store/chipotle-mexican-grill-24680/'); document.querySelector('#title').textContent = 'Chipotle Mexican Grill';`);
+    await hover('store page after in-app navigation', '#title', /246 GREAT MALL DR/);
+
+    console.log(failed ? `\n${failed} FAILED` : '\nall passed');
+    process.exitCode = failed ? 1 : 0;
   } finally {
     if (sessionId) await wd('DELETE', `/session/${sessionId}`).catch(() => {});
     driver.kill();

@@ -21,43 +21,74 @@
   const providerById = (id) => RH.providers.find((p) => p.id === id);
   const describe = (p) => ({ id: p.id, label: p.label, agency: p.agency, url: p.url, scale: p.scale });
 
-  // Where is this restaurant? Its own address if known, otherwise assume it's
-  // near the user (delivery range), otherwise the configured default region.
+  // Where is this restaurant? In order of trust: its own address, the city in its
+  // name or URL, near the user (delivery range), the configured default region.
+  // Also records on q what the chosen provider should know about the location.
   function pickProvider(q, settings) {
     if (q.lat != null || q.city || q.zip) {
       const loc = { lat: q.lat, lng: q.lng, city: q.city, state: q.state, zip: q.zip };
-      const p = RH.providers.find((x) => x.covers(loc));
-      return { provider: p || null, known: true };
+      const provider = RH.providers.find((x) => x.covers(loc)) || null;
+      if (provider && q.city) q.city = provider.canonCity(q.city);
+      return { provider, known: true };
     }
-    if (settings.home) {
-      const p = RH.providers.find((x) => x.covers({ lat: settings.home.lat, lng: settings.home.lng }));
-      if (p) return { provider: p, known: false };
+
+    let assumed = settings.home && RH.providers.find((x) => x.covers({ lat: settings.home.lat, lng: settings.home.lng }));
+    assumed = assumed || providerById(settings.defaultProvider) || RH.providers[0];
+
+    let found = null; // {city, provider}
+    for (const provider of [assumed, ...RH.providers.filter((p) => p !== assumed)]) {
+      const city = RH.match.findCity(q, provider.cities || []);
+      if (city && (!found || city.length > found.city.length)) found = { city, provider };
     }
-    return { provider: providerById(settings.defaultProvider) || RH.providers[0], known: false };
+    // Neighbouring towns count only where the URL adds them to the name; "Cafe
+    // Fremont" may well be somewhere else.
+    const outside = assumed.notCities && RH.match.findCity({ ...q, nameHint: [], display: [] }, assumed.notCities);
+    if (outside && (!found || outside.length > found.city.length) && outside.split(' ').every((t) => q.extra.includes(t))) {
+      return { provider: null, known: true, where: outside };
+    }
+    if (found) {
+      q.hintCity = found.provider.canonCity(found.city);
+      return { provider: found.provider, known: true };
+    }
+    // The URL should end in a city, and it's one we don't recognize.
+    if (q.hintHasCity && q.extra.length) q.regionDoubt = q.extra.join(' ');
+    return { provider: assumed, known: false };
   }
+
+  const titleCase = (s) => String(s || '').toLowerCase().replace(/\b[a-z]/g, (c) => c.toUpperCase());
 
   async function lookup(msg) {
     const settings = await getSettings();
-    const q = RH.match.buildQuery({ name: msg.name, hint: msg.hint, address: msg.address, home: settings.home });
-    if (!q.tokens.length) return { status: 'notfound', query: q.name };
-
-    const { provider, known } = pickProvider(q, settings);
-    if (!provider) {
-      const where = [msg.address && msg.address.city, msg.address && msg.address.state].filter(Boolean).join(', ');
-      return { status: 'nocoverage', query: q.name, where };
-    }
-
-    const key = JSON.stringify([provider.id, q.name, [...q.hintTokens].sort(), q.addr, q.lat, q.lng, settings.home]);
+    const key = JSON.stringify([msg.name, msg.hint, msg.hintHasCity, msg.address, settings.home, settings.defaultProvider]);
     const hit = cache.get(key);
     if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.value;
 
-    const found = await provider.lookup(q);
-    const value = found
-      ? { status: 'ok', query: q.name, provider: describe(provider), locationKnown: known, ...found }
-      : { status: 'notfound', query: q.name, provider: describe(provider), locationKnown: known };
+    const value = await resolve(msg, settings);
     if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value);
     cache.set(key, { at: Date.now(), value });
     return value;
+  }
+
+  async function resolve(msg, settings) {
+    const q = RH.match.buildQuery({ name: msg.name, hint: msg.hint, hintHasCity: msg.hintHasCity, address: msg.address, home: settings.home });
+    if (!q.tokens.length) return { status: 'notfound', query: q.name || msg.name };
+
+    const { provider, known, where } = pickProvider(q, settings);
+    if (!provider) {
+      const a = msg.address || {};
+      return { status: 'nocoverage', query: q.name, where: titleCase(where) || [a.city, a.state].filter(Boolean).join(', ') };
+    }
+
+    const found = await provider.lookup(q);
+    const base = {
+      query: q.name,
+      provider: describe(provider),
+      locationKnown: known,
+      address: q.addr ? [msg.address.street, msg.address.city].filter(Boolean).join(', ') : null,
+    };
+    return found && found.matches.length
+      ? { status: 'ok', ...base, ...found }
+      : { status: 'notfound', ...base, elsewhere: found ? found.elsewhere : 0 };
   }
 
   const scc = () => providerById('scc');

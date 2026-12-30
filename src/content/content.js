@@ -5,18 +5,22 @@
   const site = RH.siteFor(location.hostname);
   if (!site) return;
 
+  const X = RH.extract;
   const HIDE_DELAY = 180;
-  const PAGE_FETCH_TIMEOUT = 5000;
-  const BADGE_WORDS = /^(sponsored|ad|new|promoted|dashpass|top offer|popular|closed|open|pickup|delivery|featured|save|free)\b/i;
+  const PAGE_FETCH_TIMEOUT = 6000;
+  const FETCH_COOLDOWN = 10 * 60 * 1000; // after the site refuses a background request
+  const MISS_TTL = 60 * 1000;
+  const MAX_CLIMB = 6;
 
   let settings = { hoverDelay: 400, fetchStorePage: true };
-  let current = null; // {key, card}
+  let current = null; // {key, card, href}
   let showTimer = null;
   let hideTimer = null;
+  let watchTimer = null;
   let requestSeq = 0;
   let pinned = false;
-  const targetCache = new WeakMap();
-  const addressCache = new Map();
+  let noFetchUntil = 0;
+  const addressCache = new Map(); // store id -> {address, until}
 
   browser.runtime.sendMessage({ type: 'getSettings' }).then((s) => s && !s.error && (settings = s), () => {});
   browser.storage.onChanged.addListener((changes) => {
@@ -24,166 +28,167 @@
   });
 
   // ---------- finding the restaurant under the pointer ----------
+  // Nothing here is cached per element: these are React apps that reuse the same
+  // nodes for different restaurants.
 
-  function storeMatch(a) {
-    if (!a || !a.href) return null;
-    let u;
-    try {
-      u = new URL(a.href, location.href);
-    } catch (e) {
-      return null;
-    }
-    if (!site.host.test(u.hostname)) return null;
-    const m = site.storePath.exec(u.pathname);
-    return m ? { url: u.origin + u.pathname, slug: decodeURIComponent(m[1]) } : null;
+  const pageStore = () => RH.parseStoreUrl(site, location.href);
+
+  // The store a link stands for, or null for non-store links and menu items.
+  function storeOf(a) {
+    const s = a && RH.parseStoreUrl(site, a.getAttribute('href'), location.href);
+    return s && !s.sub ? s : null;
   }
 
-  function storeLinksIn(el) {
+  // Distinct stores linked from inside el (stops at two; that's all we ask).
+  // Keyed by store id, since one card may link the same store by several URLs.
+  function storesIn(el) {
     const found = new Map();
     for (const a of el.querySelectorAll('a[href]')) {
-      const m = storeMatch(a);
-      if (m && !found.has(m.url)) found.set(m.url, { a, m });
+      const store = storeOf(a);
+      if (!store) continue;
+      const prev = found.get(store.id);
+      if (!prev) found.set(store.id, { anchor: a, store });
+      else if (!prev.store.words && store.words) prev.store = store;
       if (found.size > 1) break;
     }
     return found;
   }
 
-  // The card is the largest ancestor that still contains only this one store link.
-  function cardRoot(anchor, url) {
+  // The card is the largest nearby ancestor that still holds only this one store.
+  function cardRoot(anchor, id) {
+    const known = site.cardSelector && anchor.closest(site.cardSelector);
+    if (known && storesIn(known).size <= 1) return known;
     let card = anchor;
-    for (let i = 0; i < 6 && card.parentElement && card.parentElement !== document.body; i++) {
-      const links = storeLinksIn(card.parentElement);
-      if (links.size !== 1 || !links.has(url)) break;
+    for (let i = 0; i < MAX_CLIMB && card.parentElement && card.parentElement !== document.body; i++) {
+      const stores = storesIn(card.parentElement);
+      if (stores.size !== 1 || !stores.has(id) || card.parentElement.matches('main, [role="main"], section, ul, ol')) break;
       card = card.parentElement;
     }
     return card;
   }
 
+  function headerOf(el) {
+    for (const sel of site.headerSelectors) {
+      const h = el.closest(sel);
+      if (h) return h;
+    }
+    const h1 = el.closest('h1');
+    // An open menu item can bring its own h1, inside a dialog.
+    return h1 && !h1.closest('[role="dialog"], [aria-modal="true"]') ? h1 : null;
+  }
+
   function findTarget(el) {
     if (!(el instanceof Element)) return null;
-    if (targetCache.has(el)) return targetCache.get(el);
-    let result = null;
+    const page = pageStore();
+    if (page) {
+      const header = headerOf(el);
+      if (header) return { ...page, key: page.id, anchor: null, card: header, onStorePage: true };
+    }
 
+    let hit = null;
     const direct = el.closest('a[href]');
-    const dm = storeMatch(direct);
-    if (dm) {
-      result = { ...dm, anchor: direct, card: cardRoot(direct, dm.url) };
+    const store = storeOf(direct);
+    if (store) {
+      const card = cardRoot(direct, store.id);
+      const best = storesIn(card).get(store.id);
+      hit = { anchor: direct, store: best && best.store.words ? best.store : store, card };
     } else {
       // Some cards use a sibling overlay link rather than wrapping the content.
       let node = el;
-      for (let i = 0; i < 6 && node && node !== document.body; i++, node = node.parentElement) {
-        const links = storeLinksIn(node);
-        if (links.size > 1) break;
-        if (links.size === 1) {
-          const { a, m } = links.values().next().value;
-          result = { ...m, anchor: a, card: cardRoot(a, m.url) };
+      for (let i = 0; i < MAX_CLIMB && node && node !== document.body; i++, node = node.parentElement) {
+        const stores = storesIn(node);
+        if (stores.size > 1) break;
+        if (stores.size === 1) {
+          const { anchor, store: s } = stores.values().next().value;
+          hit = { anchor, store: s, card: cardRoot(anchor, s.id) };
+          // A lone link far away in a big container isn't what's being pointed at.
+          if (!hit.card.contains(el)) hit = null;
           break;
         }
       }
     }
-
-    if (!result) {
-      const h1 = el.closest('h1');
-      const pm = h1 && site.storePath.exec(location.pathname);
-      if (pm) {
-        result = { url: location.origin + location.pathname, slug: decodeURIComponent(pm[1]), anchor: null, card: h1, onStorePage: true };
-      }
+    if (hit) {
+      // Links back to the store whose page this is ("see menu", breadcrumbs) aren't cards.
+      if (page && page.id === hit.store.id) return null;
+      return { ...hit.store, key: hit.store.id, anchor: hit.anchor, card: hit.card };
     }
-    targetCache.set(el, result);
-    return result;
-  }
 
-  function tidy(s) {
-    return String(s || '').replace(/\s+/g, ' ').trim();
-  }
-
-  function plausibleName(s) {
-    return s.length >= 2 && s.length <= 70 && /[A-Za-z]/.test(s) && !BADGE_WORDS.test(s) &&
-      !/^\$|\d\s*min\b|\d\s*mi\b|^\d+(\.\d+)?\s*(\(|★|stars?)|delivery fee|% off|\bratings?\b/i.test(s);
-  }
-
-  function extractName(target) {
-    const { card, anchor, slug } = target;
-    if (target.onStorePage) return tidy(card.textContent);
-    for (const sel of site.nameSelectors) {
-      const el = card.querySelector(sel);
-      if (el && plausibleName(tidy(el.textContent))) return tidy(el.textContent);
-    }
-    const heading = card.querySelector('h1, h2, h3, h4, [role="heading"]');
-    if (heading && plausibleName(tidy(heading.textContent))) return tidy(heading.textContent);
-
-    const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
-    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-      const text = tidy(n.nodeValue);
-      if (plausibleName(text)) return text;
-    }
-    const label = tidy(anchor && anchor.getAttribute('aria-label'));
-    if (label && plausibleName(label.split(',')[0])) return tidy(label.split(',')[0]);
-    const img = card.querySelector('img[alt]');
-    if (img && plausibleName(tidy(img.alt))) return tidy(img.alt);
-    return tidy(site.slugWords(slug).replace(/-/g, ' '));
-  }
-
-  // ---------- finding the restaurant's address ----------
-
-  function addressFromDocument(doc) {
-    for (const script of doc.querySelectorAll('script[type="application/ld+json"]')) {
-      let data;
-      try {
-        data = JSON.parse(script.textContent);
-      } catch (e) {
-        continue;
-      }
-      const stack = [data];
-      while (stack.length) {
-        const node = stack.pop();
-        if (!node || typeof node !== 'object') continue;
-        if (Array.isArray(node)) {
-          stack.push(...node);
-          continue;
-        }
-        const a = node.address;
-        if (a && typeof a === 'object' && (a.streetAddress || a.addressLocality)) {
-          const geo = node.geo || {};
-          return {
-            name: typeof node.name === 'string' ? node.name : null,
-            street: a.streetAddress || '',
-            city: a.addressLocality || '',
-            state: a.addressRegion || '',
-            zip: a.postalCode || '',
-            lat: geo.latitude != null ? Number(geo.latitude) : null,
-            lng: geo.longitude != null ? Number(geo.longitude) : null,
-          };
-        }
-        if (node['@graph']) stack.push(node['@graph']);
-      }
+    // A recognizable card that navigates by script, with no link to read.
+    const card = site.cardSelector && el.closest(site.cardSelector);
+    if (card && storesIn(card).size === 0) {
+      const target = { id: null, words: '', url: null, anchor: null, card };
+      const name = extractName(target);
+      return name ? { ...target, key: `name:${name}` } : null;
     }
     return null;
   }
 
-  async function addressFor(target, name) {
+  function extractName(target) {
+    const { card, anchor, words } = target;
+    const candidates = [];
+    const add = (source, text) => text && candidates.push({ source, text });
     if (target.onStorePage) {
-      const a = addressFromDocument(document);
-      // After in-app navigation the JSON-LD can still describe the previous store.
-      const first = (s) => tidy(s).toLowerCase().replace(/[^a-z0-9 ]/g, '').split(' ')[0];
-      return a && (!a.name || first(a.name) === first(name)) ? a : null;
+      add('selector', card.textContent);
+      add('text', document.title.split(/\s+[|\-–—]\s+/)[0]);
+      return X.pickName(candidates, words) || X.tidy(card.textContent) || words;
     }
-    if (addressCache.has(target.url)) return addressCache.get(target.url);
-    let result = null;
+    for (const sel of site.nameSelectors) for (const el of card.querySelectorAll(sel)) add('selector', el.textContent);
+    for (const el of card.querySelectorAll('h1, h2, h3, h4, h5, [role="heading"]')) add('heading', el.textContent);
+    const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) => (n.parentElement && n.parentElement.closest('style, script, noscript') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+    });
+    for (let n = walker.nextNode(), i = 0; n && i < 60; n = walker.nextNode(), i++) add('text', n.nodeValue);
+    for (const el of [anchor, card]) {
+      const label = el && el.getAttribute('aria-label');
+      if (label) add('label', label.split(/\s*[,•·|]\s*/)[0]);
+    }
+    for (const img of card.querySelectorAll('img[alt]')) add('alt', img.alt);
+    return X.pickName(candidates, words) || words;
+  }
+
+  // ---------- finding the restaurant's address ----------
+
+  function addressFromDocument(doc, want) {
+    const texts = (sel) => [...doc.querySelectorAll(sel)].map((s) => s.textContent);
+    return X.addressFromPage(
+      {
+        jsonLd: texts('script[type="application/ld+json"]'),
+        json: texts('script#__NEXT_DATA__, script[type="application/json"]'),
+        scripts: texts('script:not([type]), script[type="text/javascript"]').filter((t) => t.includes('__next_f')),
+      },
+      want
+    );
+  }
+
+  async function addressFor(target, name) {
+    const want = { id: target.id, name };
+    if (target.onStorePage) {
+      // After in-app navigation the document can still describe the previous
+      // store; addressFromDocument only accepts data identifiable as this one.
+      const a = addressFromDocument(document, want);
+      if (a && (a.street || a.lat != null)) return a;
+    }
+    if (!target.url || !settings.fetchStorePage) return null;
+    const hit = addressCache.get(target.id);
+    if (hit && Date.now() < hit.until) return hit.address;
+    if (Date.now() < noFetchUntil) return null;
+
+    let address = null;
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), PAGE_FETCH_TIMEOUT);
     try {
       // content.fetch (Firefox) sends the request as the page would, cookies included.
       const doFetch = typeof content !== 'undefined' && content.fetch ? content.fetch.bind(content) : fetch;
       const res = await doFetch(target.url, { credentials: 'include', signal: ctl.signal });
-      if (res.ok) result = addressFromDocument(new DOMParser().parseFromString(await res.text(), 'text/html'));
+      if (res.ok) address = addressFromDocument(new DOMParser().parseFromString(await res.text(), 'text/html'), want);
+      else if (res.status === 403 || res.status === 429) noFetchUntil = Date.now() + FETCH_COOLDOWN;
     } catch (e) {
-      result = null;
+      address = null;
     } finally {
       clearTimeout(timer);
     }
-    addressCache.set(target.url, result);
-    return result;
+    addressCache.set(target.id, { address, until: address ? Infinity : Date.now() + MISS_TTL });
+    return address;
   }
 
   // ---------- lookup flow ----------
@@ -191,26 +196,30 @@
   async function run(target) {
     const seq = ++requestSeq;
     const name = extractName(target);
-    const hint = site.slugWords(target.slug).replace(/-/g, ' ');
-    const stale = () => seq !== requestSeq || !current || current.key !== target.url;
-    const ask = (address) => browser.runtime.sendMessage({ type: 'lookup', name, hint, address, site: site.id });
+    const stale = () => seq !== requestSeq || !current || current.key !== target.key;
+    const show = (res) => RH.tooltip.show(target.card, res);
+    const ask = (address) =>
+      browser.runtime.sendMessage({ type: 'lookup', name, hint: target.words, hintHasCity: !!site.slugEndsWithCity, address, site: site.id });
 
-    RH.tooltip.show(target.card, { status: 'loading', query: name });
+    show({ status: 'loading', query: name });
     try {
       let address = target.onStorePage ? await addressFor(target, name) : null;
+      if (stale()) return;
       let res = await ask(address);
       if (stale()) return;
-      const settled = res.status === 'ok' && !res.ambiguous;
-      if (!settled && !address && settings.fetchStorePage && !target.onStorePage) {
-        RH.tooltip.show(target.card, { ...res, refining: true });
+      // Anything not already pinned to a place is worth checking against the
+      // restaurant's own address before presenting it as this restaurant's record.
+      const settled = res.status === 'error' || res.status === 'nocoverage' || (res.status === 'ok' && res.verified && !res.ambiguous);
+      if (!settled && !address && !target.onStorePage && target.url && settings.fetchStorePage) {
+        show({ ...res, refining: true });
         address = await addressFor(target, name);
         if (stale()) return;
         if (address) res = await ask(address);
         if (stale()) return;
       }
-      RH.tooltip.show(target.card, res);
+      show(res);
     } catch (e) {
-      if (!stale()) RH.tooltip.show(target.card, { status: 'error', query: name, error: String((e && e.message) || e) });
+      if (!stale()) show({ status: 'error', query: name, error: String((e && e.message) || e) });
     }
   }
 
@@ -223,10 +232,21 @@
   function hide() {
     clearTimeout(hideTimer);
     hideTimer = null;
+    clearInterval(watchTimer);
+    watchTimer = null;
     current = null;
     pinned = false;
     requestSeq++;
     RH.tooltip.hide();
+  }
+
+  // These sites navigate and re-render without a page load; don't leave a
+  // tooltip behind for a card that is gone.
+  function watch() {
+    clearInterval(watchTimer);
+    watchTimer = setInterval(() => {
+      if (current && (!current.card.isConnected || current.href !== location.href)) reset();
+    }, 300);
   }
 
   function reset() {
@@ -241,9 +261,10 @@
     (e) => {
       if (pinned) return;
       const target = findTarget(e.target);
-      if (target && current && current.key === target.url) {
+      if (target && current && current.key === target.key && current.card === target.card) {
         clearTimeout(hideTimer);
         hideTimer = null;
+        cancelShow();
         return;
       }
       if (current && !hideTimer) hideTimer = setTimeout(hide, HIDE_DELAY);
@@ -253,7 +274,9 @@
         showTimer = null;
         clearTimeout(hideTimer);
         hideTimer = null;
-        current = { key: target.url, card: target.card };
+        if (!target.card.isConnected) return;
+        current = { key: target.key, card: target.card, href: location.href };
+        watch();
         run(target);
       }, settings.hoverDelay);
     },
@@ -275,5 +298,12 @@
   );
   document.addEventListener('mousedown', (e) => pinned && !RH.tooltip.contains(e.target) && reset(), true);
   document.addEventListener('mouseleave', () => !pinned && reset());
-  window.addEventListener('scroll', (e) => current && !RH.tooltip.contains(e.target) && reset(), { passive: true, capture: true });
+  // Only scrolling that moves the card matters; auto-advancing carousels elsewhere don't.
+  window.addEventListener(
+    'scroll',
+    (e) => {
+      if (current && !RH.tooltip.contains(e.target) && (e.target === document || e.target.contains(current.card))) reset();
+    },
+    { passive: true, capture: true }
+  );
 })();
